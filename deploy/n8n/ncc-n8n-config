@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""Apply allowlisted server settings to the local n8n environment.
+
+Installed as /usr/local/bin/ncc-n8n-config (root:root 0755). The NCC web user
+may run only this file through sudo. It reads one JSON object on stdin:
+
+  {"action": "status"}
+  {"action": "apply", "settings": {...}, "smtp": {...}, "clear_smtp": false}
+  {"action": "test_email", "to": "ops@example.com"}
+
+Only the keys listed below can be changed. Values are validated again here,
+written atomically to /etc/n8n/n8n.env, and n8n is restarted with a health
+check and rollback. Secrets are never printed in the response.
+"""
+
+import grp
+import json
+import os
+import re
+import shutil
+import smtplib
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from email.message import EmailMessage
+from email.utils import formataddr, parseaddr
+from zoneinfo import ZoneInfo
+
+ENV_PATH = "/etc/n8n/n8n.env"
+VERSION_PATH = "/var/lib/n8n/.ncc-n8n-version"
+HEALTH_URL = "http://127.0.0.1:5678/healthz"
+SERVICE = "ncc-n8n"
+MAX_INPUT = 65536
+
+BOOLS = {"true", "false"}
+LOG_LEVELS = {"error", "warn", "info", "debug"}
+SAVE_MODES = {"none", "all"}
+ENCRYPTIONS = {"ssl", "starttls", "none"}
+EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
+HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+SAFE_VALUE_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
+TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
+
+
+class ConfigError(Exception):
+    pass
+
+
+def fail(message):
+    return {"ok": False, "error": message}
+
+
+def clean_text(value, field, max_len, allow_empty=True):
+    if not isinstance(value, str):
+        raise ConfigError(f"{field} must be text.")
+    value = value.strip()
+    if not allow_empty and value == "":
+        raise ConfigError(f"{field} is required.")
+    if len(value) > max_len:
+        raise ConfigError(f"{field} is too long.")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ConfigError(f"{field} contains control characters.")
+    return value
+
+
+def valid_host(value):
+    if not value or len(value) > 253:
+        return False
+    parts = value.split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        return all(0 <= int(p) <= 255 for p in parts)
+    return bool(HOST_RE.match(value))
+
+
+def valid_email(value):
+    return bool(EMAIL_RE.match(value)) and len(value) <= 254
+
+
+def format_value(value):
+    if SAFE_VALUE_RE.match(value):
+        return value
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def unquote_value(value):
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        inner = value[1:-1]
+        if value[0] == '"':
+            inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+        return inner
+    return value
+
+
+def read_env():
+    if not os.path.isfile(ENV_PATH):
+        raise ConfigError(f"Missing {ENV_PATH}. Install n8n first.")
+    values = {}
+    with open(ENV_PATH, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            values[key.strip()] = unquote_value(value.strip())
+    return values
+
+
+def write_env(updates, old_text):
+    """Return new env text. updates maps key -> value (None removes the key)."""
+    lines = old_text.splitlines()
+    seen = set()
+    out = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped and not stripped.startswith("export "):
+            key = stripped.split("=", 1)[0].strip()
+            if key in updates:
+                if key in seen:
+                    continue
+                seen.add(key)
+                new_value = updates[key]
+                if new_value is None:
+                    continue
+                out.append(f"{key}={format_value(new_value)}")
+                continue
+        out.append(line)
+    order = [
+        "N8N_EMAIL_MODE", "N8N_SMTP_HOST", "N8N_SMTP_PORT", "N8N_SMTP_SSL",
+        "N8N_SMTP_STARTTLS", "N8N_SMTP_USER", "N8N_SMTP_PASS", "N8N_SMTP_SENDER",
+        "GENERIC_TIMEZONE", "N8N_LOG_LEVEL", "EXECUTIONS_DATA_PRUNE",
+        "EXECUTIONS_DATA_MAX_AGE", "EXECUTIONS_DATA_SAVE_ON_SUCCESS",
+        "EXECUTIONS_DATA_SAVE_ON_ERROR", "N8N_PAYLOAD_SIZE_MAX",
+    ]
+    for key in order:
+        if key in updates and key not in seen and updates[key] is not None:
+            out.append(f"{key}={format_value(updates[key])}")
+    return "\n".join(out) + "\n"
+
+
+def write_atomic(text):
+    directory = os.path.dirname(ENV_PATH)
+    fd, tmp = tempfile.mkstemp(prefix=".n8n.env.", dir=directory)
+    try:
+        os.fchmod(fd, 0o640)
+        try:
+            gid = grp.getgrnam("n8n").gr_gid
+        except KeyError:
+            gid = 0
+        os.fchown(fd, 0, gid)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, ENV_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def systemctl(*args):
+    exe = shutil.which("systemctl") or "/usr/bin/systemctl"
+    return subprocess.run([exe, *args], capture_output=True, text=True, timeout=60)
+
+
+def service_active():
+    try:
+        return systemctl("is-active", SERVICE).stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+def wait_health(timeout=45):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(HEALTH_URL, timeout=2) as resp:
+                if 200 <= resp.status < 300:
+                    return True
+        except Exception:
+            pass
+        time.sleep(1.5)
+    return False
+
+
+def restart_with_rollback(new_text, old_text):
+    if new_text == old_text:
+        return True, False
+    write_atomic(new_text)
+    try:
+        res = systemctl("restart", SERVICE)
+    except Exception as exc:
+        res = None
+        err = str(exc)
+    else:
+        err = (res.stderr or res.stdout or "").strip()
+    if res is None or res.returncode != 0 or not wait_health():
+        try:
+            write_atomic(old_text)
+            systemctl("restart", SERVICE)
+            wait_health(20)
+        except Exception:
+            pass
+        if err:
+            print(f"n8n restart error: {err}", file=sys.stderr)
+        raise ConfigError("n8n did not pass the health check; previous settings restored.")
+    return True, True
+
+
+def version():
+    try:
+        with open(VERSION_PATH, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def parse_sender(sender):
+    name, email = parseaddr(sender)
+    return email.strip(), name.strip()
+
+
+def status_payload(values):
+    settings = {}
+    for key in (
+        "GENERIC_TIMEZONE", "N8N_LOG_LEVEL", "EXECUTIONS_DATA_PRUNE",
+        "EXECUTIONS_DATA_MAX_AGE", "EXECUTIONS_DATA_SAVE_ON_SUCCESS",
+        "EXECUTIONS_DATA_SAVE_ON_ERROR", "N8N_PAYLOAD_SIZE_MAX",
+    ):
+        settings[key] = values.get(key, "")
+    from_email, from_name = parse_sender(values.get("N8N_SMTP_SENDER", ""))
+    ssl_on = values.get("N8N_SMTP_SSL", "false").lower() == "true"
+    starttls_on = values.get("N8N_SMTP_STARTTLS", "false").lower() == "true"
+    if ssl_on:
+        encryption = "ssl"
+    elif starttls_on:
+        encryption = "starttls"
+    else:
+        encryption = "none"
+    host = values.get("N8N_SMTP_HOST", "")
+    editor = values.get("N8N_EDITOR_BASE_URL", "")
+    redirect = (editor.rstrip("/") + "/rest/oauth2-credential/callback") if editor else ""
+    return {
+        "ok": True,
+        "installed": True,
+        "service_active": service_active(),
+        "version": version(),
+        "editor_url": editor.rstrip("/"),
+        "webhook_url": values.get("N8N_WEBHOOK_URL", "").rstrip("/"),
+        "oauth_redirect_url": redirect,
+        "settings": settings,
+        "smtp": {
+            "configured": bool(host),
+            "host": host,
+            "port": values.get("N8N_SMTP_PORT", ""),
+            "encryption": encryption,
+            "username": values.get("N8N_SMTP_USER", ""),
+            "password_set": bool(values.get("N8N_SMTP_PASS", "")),
+            "from_email": from_email,
+            "from_name": from_name,
+        },
+    }
+
+
+def validate_settings(raw):
+    if not isinstance(raw, dict):
+        raise ConfigError("settings must be an object.")
+    out = {}
+    if "GENERIC_TIMEZONE" in raw:
+        tz = clean_text(raw["GENERIC_TIMEZONE"], "Time zone", 64, allow_empty=False)
+        if not TZ_RE.match(tz):
+            raise ConfigError("Time zone is not valid.")
+        try:
+            ZoneInfo(tz)
+        except Exception:
+            raise ConfigError("Time zone is not valid (use an IANA name such as UTC or America/Chicago).")
+        out["GENERIC_TIMEZONE"] = tz
+    if "N8N_LOG_LEVEL" in raw:
+        v = clean_text(raw["N8N_LOG_LEVEL"], "Log level", 16, allow_empty=False).lower()
+        if v not in LOG_LEVELS:
+            raise ConfigError("Log level must be error, warn, info or debug.")
+        out["N8N_LOG_LEVEL"] = v
+    if "EXECUTIONS_DATA_PRUNE" in raw:
+        v = clean_text(raw["EXECUTIONS_DATA_PRUNE"], "Prune executions", 8, allow_empty=False).lower()
+        if v not in BOOLS:
+            raise ConfigError("Prune executions must be true or false.")
+        out["EXECUTIONS_DATA_PRUNE"] = v
+    if "EXECUTIONS_DATA_MAX_AGE" in raw:
+        v = int(raw["EXECUTIONS_DATA_MAX_AGE"])
+        if v < 1 or v > 8760:
+            raise ConfigError("Execution max age must be between 1 and 8760 hours.")
+        out["EXECUTIONS_DATA_MAX_AGE"] = str(v)
+    if "EXECUTIONS_DATA_SAVE_ON_SUCCESS" in raw:
+        v = clean_text(raw["EXECUTIONS_DATA_SAVE_ON_SUCCESS"], "Save on success", 8, allow_empty=False).lower()
+        if v not in SAVE_MODES:
+            raise ConfigError("Save on success must be none or all.")
+        out["EXECUTIONS_DATA_SAVE_ON_SUCCESS"] = v
+    if "EXECUTIONS_DATA_SAVE_ON_ERROR" in raw:
+        v = clean_text(raw["EXECUTIONS_DATA_SAVE_ON_ERROR"], "Save on error", 8, allow_empty=False).lower()
+        if v not in SAVE_MODES:
+            raise ConfigError("Save on error must be none or all.")
+        out["EXECUTIONS_DATA_SAVE_ON_ERROR"] = v
+    if "N8N_PAYLOAD_SIZE_MAX" in raw:
+        v = int(raw["N8N_PAYLOAD_SIZE_MAX"])
+        if v < 1 or v > 64:
+            raise ConfigError("Payload size limit must be between 1 and 64 MB.")
+        out["N8N_PAYLOAD_SIZE_MAX"] = str(v)
+    return out
+
+
+def validate_smtp(raw, existing):
+    if not isinstance(raw, dict):
+        raise ConfigError("smtp must be an object.")
+    host = clean_text(raw.get("host", ""), "SMTP host", 253, allow_empty=False)
+    if not valid_host(host):
+        raise ConfigError("SMTP host is not a valid host name or IPv4 address.")
+    encryption = clean_text(raw.get("encryption", "starttls"), "Encryption", 16, allow_empty=False).lower()
+    if encryption not in ENCRYPTIONS:
+        raise ConfigError("Encryption must be ssl, starttls or none.")
+    default_port = {"ssl": 465, "starttls": 587, "none": 25}[encryption]
+    try:
+        port = int(raw.get("port", default_port) or default_port)
+    except (TypeError, ValueError):
+        raise ConfigError("SMTP port must be a number.")
+    if port < 1 or port > 65535:
+        raise ConfigError("SMTP port must be between 1 and 65535.")
+    username = clean_text(raw.get("username", ""), "Username", 320)
+    password_in = raw.get("password", "")
+    if not isinstance(password_in, str):
+        raise ConfigError("Password must be text.")
+    if any(ord(c) < 32 or ord(c) == 127 for c in password_in):
+        raise ConfigError("Password contains control characters.")
+    if len(password_in) > 1024:
+        raise ConfigError("Password is too long.")
+    password = password_in if password_in != "" else existing.get("N8N_SMTP_PASS", "")
+    from_email = clean_text(raw.get("from_email", ""), "From email", 254, allow_empty=False).lower()
+    if not valid_email(from_email):
+        raise ConfigError("From email is not valid.")
+    from_name = clean_text(raw.get("from_name", ""), "From name", 100)
+    sender = formataddr((from_name, from_email)) if from_name else from_email
+    return {
+        "N8N_EMAIL_MODE": "smtp",
+        "N8N_SMTP_HOST": host,
+        "N8N_SMTP_PORT": str(port),
+        "N8N_SMTP_SSL": "true" if encryption == "ssl" else "false",
+        "N8N_SMTP_STARTTLS": "true" if encryption == "starttls" else "false",
+        "N8N_SMTP_USER": username,
+        "N8N_SMTP_PASS": password,
+        "N8N_SMTP_SENDER": sender,
+    }
+
+
+def do_apply(payload):
+    values = read_env()
+    with open(ENV_PATH, "r", encoding="utf-8") as fh:
+        old_text = fh.read()
+    updates = {}
+    if payload.get("clear_smtp") is True:
+        for key in (
+            "N8N_EMAIL_MODE", "N8N_SMTP_HOST", "N8N_SMTP_PORT", "N8N_SMTP_SSL",
+            "N8N_SMTP_STARTTLS", "N8N_SMTP_USER", "N8N_SMTP_PASS", "N8N_SMTP_SENDER",
+        ):
+            updates[key] = None
+    if "settings" in payload:
+        updates.update(validate_settings(payload["settings"]))
+    if "smtp" in payload and payload.get("clear_smtp") is not True:
+        updates.update(validate_smtp(payload["smtp"], values))
+    if not updates:
+        raise ConfigError("No settings were provided.")
+    new_text = write_env(updates, old_text)
+    changed = new_text != old_text
+    backup = ""
+    if changed:
+        backup = ENV_PATH + ".ncc-backup"
+        try:
+            with open(backup, "w", encoding="utf-8") as fh:
+                fh.write(old_text)
+            os.chmod(backup, 0o600)
+        except OSError:
+            backup = ""
+    try:
+        _, restarted = restart_with_rollback(new_text, old_text)
+    finally:
+        if backup:
+            try:
+                os.unlink(backup)
+            except OSError:
+                pass
+    result = status_payload(read_env())
+    result["restarted"] = restarted
+    return result
+
+
+def do_test_email(payload):
+    values = read_env()
+    host = values.get("N8N_SMTP_HOST", "")
+    if not host:
+        raise ConfigError("SMTP is not configured for the n8n server yet.")
+    to = clean_text(payload.get("to", ""), "Recipient", 254, allow_empty=False).lower()
+    if not valid_email(to):
+        raise ConfigError("Recipient email is not valid.")
+    from_email, from_name = parse_sender(values.get("N8N_SMTP_SENDER", ""))
+    if not valid_email(from_email):
+        raise ConfigError("The configured From email is not valid.")
+    try:
+        port = int(values.get("N8N_SMTP_PORT", "465"))
+    except ValueError:
+        port = 465
+    ssl_on = values.get("N8N_SMTP_SSL", "true").lower() == "true"
+    starttls_on = values.get("N8N_SMTP_STARTTLS", "true").lower() == "true"
+    user = values.get("N8N_SMTP_USER", "")
+    password = values.get("N8N_SMTP_PASS", "")
+
+    msg = EmailMessage()
+    msg["Subject"] = "n8n server SMTP test from Network Command Center"
+    msg["From"] = formataddr((from_name, from_email)) if from_name else from_email
+    msg["To"] = to
+    msg.set_content(
+        "This is a test message from the n8n server SMTP settings in Network Command Center.\n"
+        "If you received it, the n8n server can send email.\n"
+    )
+    context = ssl.create_default_context()
+    try:
+        if ssl_on:
+            smtp = smtplib.SMTP_SSL(host, port, timeout=15, context=context)
+        else:
+            smtp = smtplib.SMTP(host, port, timeout=15)
+        try:
+            smtp.ehlo()
+            if starttls_on and not ssl_on:
+                smtp.starttls(context=context)
+                smtp.ehlo()
+            if user:
+                smtp.login(user, password)
+            smtp.send_message(msg)
+        finally:
+            try:
+                smtp.quit()
+            except Exception:
+                pass
+    except Exception as exc:
+        print(f"SMTP test error: {exc}", file=sys.stderr)
+        return {"ok": False, "error": "SMTP test failed. Check the SMTP host, port, encryption and credentials."}
+    return {"ok": True, "message": f"Test email sent to {to}."}
+
+
+def main():
+    if os.geteuid() != 0:
+        print(json.dumps(fail("This helper must run as root.")))
+        return 1
+    raw = sys.stdin.read(MAX_INPUT + 1)
+    if len(raw) > MAX_INPUT:
+        print(json.dumps(fail("Request is too large.")))
+        return 0
+    try:
+        payload = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        print(json.dumps(fail("Invalid JSON request.")))
+        return 0
+    if not isinstance(payload, dict):
+        print(json.dumps(fail("Request must be a JSON object.")))
+        return 0
+    action = payload.get("action", "")
+    try:
+        if action == "status":
+            print(json.dumps(status_payload(read_env())))
+        elif action == "apply":
+            print(json.dumps(do_apply(payload)))
+        elif action == "test_email":
+            print(json.dumps(do_test_email(payload)))
+        else:
+            print(json.dumps(fail("Unknown action.")))
+    except ConfigError as exc:
+        print(json.dumps(fail(str(exc))))
+    except (OSError, ValueError) as exc:
+        print(f"n8n config error: {exc}", file=sys.stderr)
+        print(json.dumps(fail("Could not update the n8n server settings.")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

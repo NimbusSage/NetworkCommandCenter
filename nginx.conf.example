@@ -1,0 +1,71 @@
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+
+    # Redirect HTTP to HTTPS (uncomment when SSL is configured)
+    # return 301 https://$host$request_uri;
+
+    root /var/www/ncc/public;
+    index index.php;
+
+    # Security headers
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    # Block access to sensitive files
+    location ~ /\.(git|env|htaccess) {
+        deny all;
+        return 404;
+    }
+
+    # Block access to non-public directories (these are above doc root
+    # but this is defense-in-depth in case of misconfiguration)
+    location ~ ^/(config|database|includes|vendor)/ {
+        deny all;
+        return 404;
+    }
+
+    # PHP processing
+    location / {
+        try_files $uri $uri/ =404;
+    }
+
+    location ~ \.php$ {
+        include fastcgi_params;
+        fastcgi_pass unix:/run/php/php-fpm.sock;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_read_timeout 120;
+    }
+
+    # SSE stream for peer identification — disable nginx buffering so events
+    # are delivered to the browser immediately as each peer is checked
+    location = /api/bgp_identify.php {
+        include fastcgi_params;
+        fastcgi_pass unix:/run/php/php-fpm.sock;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_read_timeout 600;
+        fastcgi_buffering off;
+    }
+
+    # Cache static assets
+    location ~* \.(css|js|png|jpg|jpeg|gif|ico|svg|woff2?)$ {
+        expires 7d;
+        add_header Cache-Control "public, immutable";
+    }
+}
+
+# HTTPS server block (uncomment and configure with your SSL cert,
+# or use: certbot --nginx -d your-domain.com)
+# server {
+#     listen 443 ssl http2;
+#     listen [::]:443 ssl http2;
+#     server_name your-domain.com;
+#
+#     ssl_certificate     /etc/ssl/certs/ncc.pem;
+#     ssl_certificate_key /etc/ssl/private/ncc.key;
+#
+#     # ... copy the location blocks from above ...
+# }

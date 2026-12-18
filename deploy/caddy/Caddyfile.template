@@ -1,0 +1,76 @@
+# Managed by NetworkCommandCenter. Edit values carefully and reload with:
+#   sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
+
+__GLOBAL_BLOCK__
+
+# ── NetworkCommandCenter ─────────────────────────────────────────────────────
+__NCC_SITE__ {
+    root * __INSTALL_DIR__/public
+__NCC_TLS__
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+        Content-Security-Policy "frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
+        -Server
+    }
+
+    @static path /css/* /js/* /favicon.ico
+    header @static Cache-Control "public, max-age=604800"
+
+    route {
+        # Collaborative script editor WebSocket: private networks only.
+        @collab_private {
+            path /collab/*
+            remote_ip private_ranges
+        }
+        handle @collab_private {
+            reverse_proxy 127.0.0.1:__COLLAB_PORT__ {
+                flush_interval -1
+            }
+        }
+
+        # Never serve source or internal paths (the docroot is public/).
+        @blocked path /.git/* /.env /.htaccess /config/* /database/* /includes/* /vendor/* /editor/* /collab/* /deploy/* /tests/*
+        respond @blocked 404
+
+        # MikroTik script fetch: /scripts/<name>.rsc is handled by PHP, which
+        # enforces the source-IP allowlist, the enabled flag and the fetch log.
+        # This is the only route reachable from outside the private network.
+        handle /scripts/* {
+            rewrite * /script_fetch.php
+            php_fastcgi __FPM_SOCK__
+        }
+
+        # SSE streams: flush each event immediately so scans show progress live.
+        @sse_private {
+            path /api/bgp_identify.php /api/push_scan.php
+            remote_ip private_ranges
+        }
+        handle @sse_private {
+            php_fastcgi __FPM_SOCK__ {
+                flush_interval -1
+                read_timeout 600s
+            }
+        }
+
+        # Login, UI and every API stay on the private network.
+        @private remote_ip private_ranges
+        handle @private {
+            php_fastcgi __FPM_SOCK__
+            file_server
+        }
+
+        handle {
+            respond "Not found" 404
+        }
+    }
+}
+
+__N8N_EDITOR_SITE__
+
+__N8N_SITE__

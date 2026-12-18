@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  php:
+    name: PHP ${{ matrix.php }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.1', '8.2', '8.3']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: sqlite3, mbstring, openssl, curl, zip
+          coverage: none
+          tools: composer:v2
+
+      - name: Install PHP dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist --no-dev
+
+      - name: PHP syntax check
+        run: |
+          find . \
+            \( -path ./vendor -o -path ./editor/node_modules -o -path ./collab/node_modules \) -prune -o \
+            -name '*.php' -print0 | xargs -0 -n1 php -l
+
+      - name: Run PHP tests
+        run: php tests/run.php
+
+  node:
+    name: Node / editor / collab
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Check collab server syntax
+        run: node --check collab/server.js
+
+      - name: Install editor dependencies
+        run: npm ci --prefix editor
+
+      - name: Rebuild editor bundle
+        run: npm run build --prefix editor
+
+      - name: Verify editor bundle is committed
+        run: git diff --exit-code -- public/js/script-editor.bundle.js
+
+      - name: Install collab dependencies
+        run: npm ci --prefix collab

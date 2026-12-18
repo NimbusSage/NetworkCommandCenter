@@ -1,0 +1,11 @@
+/vendor/
+/.claude/
+/public-text-register.md
+/config/app.php
+/database/*.sqlite
+/backups/
+/editor/node_modules/
+/collab/node_modules/
+
+__pycache__/
+*.pyc

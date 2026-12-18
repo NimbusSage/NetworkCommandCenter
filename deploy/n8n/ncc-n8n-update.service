@@ -1,0 +1,14 @@
+[Unit]
+Description=Update n8n for NetworkCommandCenter
+After=network-online.target ncc-n8n.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=NODE_OPTIONS=--max-old-space-size=4096
+Environment=JOBS=2
+ExecStart=/usr/bin/env bash __INSTALL_DIR__/deploy/n8n/update-n8n.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=1800

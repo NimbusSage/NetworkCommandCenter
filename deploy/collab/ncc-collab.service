@@ -1,0 +1,39 @@
+[Unit]
+Description=NCC collaborative script editor (Yjs WebSocket)
+Documentation=https://github.com/NimbusSage/NetworkCommandCenter
+After=network.target
+
+[Service]
+Type=simple
+User=__WEB_USER__
+Group=__WEB_USER__
+WorkingDirectory=__INSTALL_DIR__/collab
+Environment=NODE_ENV=production
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/ncc/collab.env
+ExecStart=/usr/bin/env node __INSTALL_DIR__/collab/server.js
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+UMask=0077
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadOnlyPaths=__INSTALL_DIR__/collab __INSTALL_DIR__/includes
+ReadWritePaths=/var/lib/ncc/collab-state
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly n8n update for NetworkCommandCenter
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=2h
+Persistent=true
+Unit=ncc-n8n-update.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,16 @@
+{
+    "name": "ncc/network-command-center",
+    "description": "A deployable web-based command and control center for networking tasks",
+    "type": "project",
+    "license": "Apache-2.0",
+    "require": {
+        "php": ">=8.1",
+        "phpseclib/phpseclib": "~3.0",
+        "phpmailer/phpmailer": "^7.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "NCC\\": "includes/"
+        }
+    }
+}

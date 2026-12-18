@@ -1,0 +1,16 @@
+{
+  "name": "ncc-collab",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Yjs WebSocket collaboration service for NCC hosted scripts.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "lib0": "^0.2.99",
+    "ws": "^8.18.1",
+    "y-protocols": "^1.0.6",
+    "yjs": "^13.6.23"
+  }
+}
