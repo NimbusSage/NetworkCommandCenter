@@ -10,6 +10,12 @@ updates:
       php-dependencies:
         patterns:
           - '*'
+    ignore:
+      # 4.x renames the namespace to phpseclib4\; the code uses phpseclib3\.
+      # Upgrade only together with a code migration.
+      - dependency-name: phpseclib/phpseclib
+        update-types:
+          - version-update:semver-major
 
   - package-ecosystem: npm
     directory: /editor
