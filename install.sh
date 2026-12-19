@@ -558,6 +558,24 @@ N8N_DOMAIN="$(echo "${N8N_DOMAIN:-}" | tr -d '[:space:]')"
 NCC_ACME_EMAIL="$(echo "${NCC_ACME_EMAIL:-}" | tr -d '[:space:]')"
 NCC_SCRIPTS_ALLOWLIST="$(echo "${NCC_SCRIPTS_ALLOWLIST:-}" | sed 's/ *, */,/g')"
 
+# Caddy redirects raw IPv4 aliases to the canonical hostname, so origins for the
+# n8n editor and collab service must be hostnames too. Falls back to the IP only
+# when no hostname was configured.
+ncc_canonical_host() {
+    local h
+    if [[ -z "$NCC_DOMAIN" ]]; then
+        echo ""
+        return 0
+    fi
+    for h in $NCC_DOMAIN ${NCC_ALIAS_HOSTS//,/ }; do
+        [[ -z "$h" ]] && continue
+        [[ "$h" =~ ^[0-9]+(\.[0-9]+){3}$ ]] && continue
+        echo "$h"
+        return 0
+    done
+    echo "$NCC_DOMAIN"
+}
+
 if [[ "$NCC_WITH_N8N" == "1" && -z "$N8N_DOMAIN" ]]; then
     warn "n8n needs a public domain name (HTTPS). Skipping n8n install."
     NCC_WITH_N8N=0
@@ -569,12 +587,14 @@ fi
 # Private origin for the n8n editor (same host as NCC, separate port).
 # The public n8n hostname serves only webhooks, forms and OAuth callbacks.
 N8N_EDITOR_PORT="${N8N_EDITOR_PORT:-9443}"
-if [[ -n "$NCC_DOMAIN" ]]; then
+_ncc_editor_host="$(ncc_canonical_host)"
+if [[ -n "$_ncc_editor_host" ]]; then
     if [[ "${NCC_TLS:-}" == "none" ]]; then
-        NCC_EDITOR_ORIGIN="http://${NCC_DOMAIN}:${N8N_EDITOR_PORT}"
+        NCC_EDITOR_ORIGIN="http://${_ncc_editor_host}:${N8N_EDITOR_PORT}"
     else
-        NCC_EDITOR_ORIGIN="https://${NCC_DOMAIN}:${N8N_EDITOR_PORT}"
+        NCC_EDITOR_ORIGIN="https://${_ncc_editor_host}:${N8N_EDITOR_PORT}"
     fi
+    unset _ncc_editor_host
 else
     _ncc_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
     NCC_EDITOR_ORIGIN="http://${_ncc_ip:-localhost}:${N8N_EDITOR_PORT}"
@@ -607,9 +627,18 @@ SCRIPTS_REPO=${SCRIPTS_REPO}
 COLLAB_STATE_DIR=${COLLAB_STATE_DIR}
 COLLAB_ORIGIN=__COLLAB_ORIGIN__
 COLLAB_EOF
-    _collab_origins=""
+    _collab_hosts=""
     for _h in $NCC_DOMAIN ${NCC_ALIAS_HOSTS//,/ }; do
         [[ -z "$_h" ]] && continue
+        # IPv4 aliases only redirect to the hostname in Caddy.
+        [[ "$_h" =~ ^[0-9]+(\.[0-9]+){3}$ ]] && continue
+        _collab_hosts="${_collab_hosts} ${_h}"
+    done
+    if [[ -z "${_collab_hosts// /}" ]]; then
+        _collab_hosts="$NCC_DOMAIN"
+    fi
+    _collab_origins=""
+    for _h in $_collab_hosts; do
         if [[ "${NCC_TLS:-}" == "none" ]]; then
             _o="http://${_h}"
         else
@@ -618,7 +647,7 @@ COLLAB_EOF
         _collab_origins="${_collab_origins:+${_collab_origins},}${_o}"
     done
     sed -i "s|__COLLAB_ORIGIN__|${_collab_origins}|" /etc/ncc/collab.env
-    unset _collab_origins _h _o
+    unset _collab_origins _collab_hosts _h _o
     chown root:"$WEB_USER" /etc/ncc/collab.env
     chmod 640 /etc/ncc/collab.env
 

@@ -87,33 +87,58 @@ $global = '';
 if ($acmeEmail !== '' && (($nccDomain !== '' && !$nccIsIp) || $n8nDomain !== '')) {
     $global = "{\n    email {$acmeEmail}\n}";
 }
-// An IP address cannot get a public ACME certificate, so serve it over plain
-// HTTP. Hostnames keep Caddy's automatic HTTPS.
+// An IP address cannot get a public ACME certificate. When a hostname is
+// configured it is the canonical origin and any IPv4 aliases only redirect to
+// it; a hostname is never downgraded to Caddy's internal CA just because an IP
+// is also listed. IP-only installs keep the internal CA (or plain HTTP).
 $nccNoTls = $nccTlsMode === 'none';
 $nccScheme = $nccNoTls ? 'http' : 'https';
 $nccHosts = $nccDomain === '' ? [] : array_merge([$nccDomain], $nccAliases);
-$nccAliasHasIp = false;
-foreach ($nccAliases as $aliasHost) {
-    if (filter_var($aliasHost, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
-        $nccAliasHasIp = true;
+$nccHostnames = [];
+$nccIps = [];
+foreach ($nccHosts as $h) {
+    if (filter_var($h, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+        $nccIps[] = $h;
+    } else {
+        $nccHostnames[] = $h;
     }
 }
+$nccCanonicalHost = $nccHostnames[0] ?? null;
+$nccServeHosts = $nccHostnames ?: $nccIps;
 if ($nccDomain === '') {
     $nccSite = 'http://:80';
 } elseif ($nccNoTls) {
-    $nccSite = implode(', ', array_map(static fn($h) => "http://{$h}", $nccHosts));
+    $nccSite = implode(', ', array_map(static fn($h) => "http://{$h}", $nccServeHosts));
 } else {
-    $nccSite = implode(', ', $nccHosts);
+    $nccSite = implode(', ', $nccServeHosts);
 }
 $nccTls = '';
 if ($nccDomain !== '' && !$nccNoTls) {
     if ($nccTlsCert !== '' && $nccTlsKey !== '') {
         $nccTls = "    tls {$nccTlsCert} {$nccTlsKey}\n";
-    } elseif ($nccTlsMode === 'internal' || $nccIsIp || $nccAliasHasIp) {
+    } elseif ($nccTlsMode === 'internal' || $nccHostnames === []) {
         $nccTls = "    tls internal\n";
     }
 }
-$nccOrigins = array_map(static fn($h) => "{$nccScheme}://{$h}", $nccHosts);
+// HSTS on a certificate the browser does not trust locks the user out with no
+// way to add an exception, so only send it when TLS is real (ACME or custom).
+$nccHsts = ($nccHostnames !== [] && !$nccNoTls && $nccTls !== "    tls internal\n")
+    ? "        Strict-Transport-Security \"max-age=31536000; includeSubDomains\"\n"
+    : '';
+// Raw-IP convenience address: no certificate can be valid for a private IP,
+// so redirect over plain HTTP to the canonical hostname.
+$nccRedirectSite = '';
+if ($nccCanonicalHost !== null && $nccIps !== []) {
+    $ipAddrs = implode(', ', array_map(static fn($ip) => "http://{$ip}", $nccIps));
+    $target = ($nccNoTls ? 'http' : 'https') . "://{$nccCanonicalHost}{uri}";
+    $nccRedirectSite = <<<CADDY
+# ── Raw-IP convenience redirect (no certificate is valid for a private IP) ────
+{$ipAddrs} {
+    redir {$target}
+}
+CADDY;
+}
+$nccOrigins = array_map(static fn($h) => "{$nccScheme}://{$h}", $nccServeHosts);
 $nccOrigin = $nccOrigins[0] ?? '';
 $nccFrameAncestors = implode(' ', $nccOrigins);
 if (strpos($fpmSock, 'unix:') === 0) {
@@ -135,7 +160,7 @@ if ($n8nDomain !== '') {
     } else {
         $editorAddr = implode(', ', array_map(
             static fn($h) => "{$nccScheme}://{$h}:{$n8nEditorPort}",
-            $nccHosts
+            $nccServeHosts
         ));
         $editorTls = $nccNoTls ? '' : $nccTls;
         $editorFrame = "        Content-Security-Policy \"frame-ancestors {$nccFrameAncestors}\"\n";
@@ -146,8 +171,7 @@ if ($n8nDomain !== '') {
 {$editorTls}    encode zstd gzip
 
     header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains"
-        X-Content-Type-Options "nosniff"
+{$nccHsts}        X-Content-Type-Options "nosniff"
         -X-Frame-Options
         Referrer-Policy "strict-origin-when-cross-origin"
         Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
@@ -190,7 +214,7 @@ if ($n8nDomain !== '') {
 
     # Only machine endpoints are reachable from the public internet. The n8n
     # editor, login, setup and API are never exposed on this hostname.
-    @public_paths path /webhook/* /webhook-waiting/* /form/* /form-waiting/* /rest/oauth2-credential/callback /assets/*
+    @public_paths path /webhook/* /webhook-waiting/* /form/* /form-waiting/* /mcp/* /rest/oauth2-credential/callback /assets/* /healthz
 
     route {
         handle @public_paths {
@@ -212,8 +236,8 @@ if ($template === false) {
     exit(1);
 }
 $out = str_replace(
-    ['__GLOBAL_BLOCK__', '__NCC_SITE__', '__NCC_TLS__', '__N8N_EDITOR_SITE__', '__N8N_SITE__', '__FPM_SOCK__', '__COLLAB_PORT__', '__INSTALL_DIR__'],
-    [$global, $nccSite, $nccTls, $n8nEditorSite, $n8nSite, $fpm, (string)$collabPort, $installDir],
+    ['__GLOBAL_BLOCK__', '__NCC_SITE__', '__NCC_TLS__', '__NCC_HSTS__', '__NCC_REDIRECT_SITE__', '__N8N_EDITOR_SITE__', '__N8N_SITE__', '__FPM_SOCK__', '__COLLAB_PORT__', '__INSTALL_DIR__'],
+    [$global, $nccSite, $nccTls, $nccHsts, $nccRedirectSite, $n8nEditorSite, $n8nSite, $fpm, (string)$collabPort, $installDir],
     $template
 );
 $out = preg_replace("/\n{3,}/", "\n\n", $out);
