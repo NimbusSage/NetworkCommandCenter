@@ -224,12 +224,12 @@ Sign in is two-step: password, then TOTP code or one recovery code. Admin → Us
 
 ## Caddy Configuration
 
-New installs use **Caddy**. The installer renders `/etc/caddy/Caddyfile` from `deploy/caddy/Caddyfile.template` using `deploy/caddy/render.php`, validates it with `caddy validate`, then starts Caddy. Named public hostnames get automatic Let's Encrypt HTTPS. A private IPv4 address gets HTTPS from Caddy's internal CA by default, or you can supply your own certificate and key with `NCC_TLS_CERT` and `NCC_TLS_KEY`.
+New installs use **Caddy**. The installer renders `/etc/caddy/Caddyfile` from `deploy/caddy/Caddyfile.template` using `deploy/caddy/render.php`, validates it with `caddy validate`, then starts Caddy. Named public hostnames get automatic Let's Encrypt HTTPS. A private IPv4 address gets HTTPS from Caddy's internal CA by default, or you can supply your own certificate and key with `NCC_TLS_CERT` and `NCC_TLS_KEY`. When both a hostname and an IPv4 alias are configured, the hostname is the canonical origin and the IP only redirects to it over plain HTTP, because no public CA can issue a certificate for a private IP.
 
 The generated Caddyfile provides:
 
 - automatic HTTPS and HTTP→HTTPS redirects for named domains
-- security headers (HSTS, CSP, nosniff, frame options, referrer policy, Permissions-Policy)
+- security headers (HSTS only when TLS is publicly trusted, CSP, nosniff, frame options, referrer policy, Permissions-Policy)
 - gzip/zstd compression
 - unbuffered SSE streaming for `/api/bgp_identify.php` and `/api/push_scan.php`
 - `/scripts/*` rewritten to `/script_fetch.php` (PHP enforces the IP allowlist, enabled flag and fetch log; no files are served directly)
@@ -250,6 +250,96 @@ sudo systemctl reload caddy
 ```
 
 If no domain is set, the config listens on `http://:80` for IP access (plain HTTP, no certificate).
+
+### Certificates for a Private Host (DNS-01)
+
+When the NCC hostname resolves to a private IP (for example `ncc.example.com -> 10.66.71.53`), Let's Encrypt cannot reach the server for the HTTP challenge. DNS-01 solves this: the ACME client writes a TXT record through RFC 2136 dynamic updates, authenticated with TSIG, and Let's Encrypt reads it from your authoritative nameservers. The steps below use Technitium DNS Server; any DNS server with RFC 2136 and TSIG support works the same way.
+
+The zone must be publicly served, since ACME queries it over the internet, even if the NCC host itself is only reachable over the VPN.
+
+**1. Technitium: TSIG key and zone policy**
+
+1. Settings → TSIG → Add. Name the key `ncc-acme`, choose `HMAC-SHA256`, save, and copy the generated shared secret (shown once).
+2. Zones → your zone (for example `inferhaven.com`) → Options → Dynamic Updates (RFC 2136): set **Allow**.
+3. In the same dialog add a Security Policy entry: TSIG key `ncc-acme`, domain `_acme-challenge.ncc.example.com`, allowed record types `TXT`. With that policy the key can change nothing else in the zone.
+
+**2. Verify the update path**
+
+Create `/root/ncc-acme.key` (mode `0600`):
+
+```
+key "ncc-acme" {
+    algorithm hmac-sha256;
+    secret "BASE64_SECRET_FROM_TECHNITIUM";
+};
+```
+
+Then, from the NCC host:
+
+```bash
+nsupdate -k /root/ncc-acme.key <<'EOF'
+server <TECHNITIUM_IP>
+zone inferhaven.com
+update add _acme-challenge.ncc.example.com. 60 TXT "test-challenge"
+send
+EOF
+dig +short TXT _acme-challenge.ncc.example.com @ns1.inferhaven.com
+```
+
+Delete the test record afterwards with the same block using `update delete`. If the TXT record is missing on some authoritative nameserver, wait for the zone transfer or raise the propagation delay below.
+
+**3. Issue and renew with certbot**
+
+```bash
+sudo apt install certbot python3-certbot-dns-rfc2136   # package names vary by distro
+sudo install -m 0755 deploy/certs/ncc-cert-deploy.sh /usr/local/sbin/ncc-cert-deploy.sh
+```
+
+Create `/etc/letsencrypt/ncc-rfc2136.ini`, mode `0600`, owned by root:
+
+```
+dns_rfc2136_server = <TECHNITIUM_IP>
+dns_rfc2136_port = 53
+dns_rfc2136_name = ncc-acme.
+dns_rfc2136_secret = BASE64_SECRET_FROM_TECHNITIUM
+dns_rfc2136_algorithm = HMAC-SHA256
+```
+
+```bash
+sudo certbot certonly \
+  --dns-rfc2136 \
+  --dns-rfc2136-credentials /etc/letsencrypt/ncc-rfc2136.ini \
+  --dns-rfc2136-propagation-seconds 60 \
+  -d ncc.example.com \
+  --deploy-hook /usr/local/sbin/ncc-cert-deploy.sh
+```
+
+The deploy hook copies the certificate to `/etc/caddy/ncc-certs/` (root:caddy, key `0640`) and reloads Caddy. Renewal is handled by the packaged `certbot.timer`.
+
+**4. Point Caddy at the certificate**
+
+```bash
+sudo NCC_DOMAIN=ncc.example.com NCC_ALIAS_HOSTS=10.66.71.53 \
+     NCC_TLS_CERT=/etc/caddy/ncc-certs/fullchain.pem \
+     NCC_TLS_KEY=/etc/caddy/ncc-certs/privkey.pem \
+     INSTALL_DIR=/var/www/ncc FPM_SOCK=unix:/run/php/php8.2-fpm.sock \
+     php deploy/caddy/render.php
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl reload caddy
+```
+
+`http://10.66.71.53` now redirects to the hostname, which serves a publicly trusted certificate.
+
+**5. Verify**
+
+```bash
+openssl s_client -connect ncc.example.com:443 -servername ncc.example.com </dev/null 2>/dev/null \
+  | openssl x509 -noout -issuer -dates
+curl -sI http://10.66.71.53 | head -3
+sudo certbot renew --dry-run
+```
+
+If Firefox already cached HSTS for the hostname it keeps forcing HTTPS, which is intended, but you may need "Forget About This Site" once while the old internal certificate is still being served.
 
 ### Migrating an Existing Nginx Install to Caddy
 
