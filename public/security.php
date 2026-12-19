@@ -111,7 +111,7 @@ require_once __DIR__ . '/../includes/header.php';
                         </div>
                         <div class="col-6">
                             <div class="sec-label">Recovery codes left</div>
-                            <div class="sec-value"><?= $recoveryLeft ?></div>
+                            <div class="sec-value" id="recovery-left"><?= $recoveryLeft ?></div>
                         </div>
                         <div class="col-12">
                             <div class="sec-label">Last sign-in</div>
@@ -138,6 +138,57 @@ require_once __DIR__ . '/../includes/header.php';
                         <i class="fa-solid fa-rotate me-1"></i>Generate new recovery codes
                     </button>
                     <div id="recovery-output" class="mt-3"></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-lg-6">
+            <div class="ncc-card h-100">
+                <div class="ncc-card-header"><span><i class="fa-solid fa-mobile-screen-button me-1"></i>Authenticator app</span></div>
+                <div class="ncc-card-body">
+                    <div id="reenroll-alert" class="alert py-2 d-none" style="font-size:.82rem"></div>
+
+                    <?php if ((int)$me['totp_enabled'] === 1): ?>
+                        <div id="reenroll-form">
+                            <p class="small text-muted mb-3">
+                                Replace the authenticator app for this account. You need your current password and a fresh
+                                code from your current app (or a recovery code). Other sessions are signed out when you finish.
+                            </p>
+                            <div class="mb-2">
+                                <label class="form-label small" for="re-pw">Current password</label>
+                                <input type="password" id="re-pw" class="form-control form-control-sm" autocomplete="current-password">
+                            </div>
+                            <div class="mb-2">
+                                <label class="form-label small" for="re-code">Code from your current app</label>
+                                <input type="text" id="re-code" class="form-control form-control-sm" autocomplete="one-time-code" placeholder="123456 or recovery code">
+                            </div>
+                            <button class="btn btn-sm btn-outline-primary" onclick="SEC.beginReenroll()">
+                                <i class="fa-solid fa-qrcode me-1"></i>Set up a new authenticator
+                            </button>
+                        </div>
+                    <?php else: ?>
+                        <p class="small text-muted mb-0">Two-factor authentication is not enabled for this account.</p>
+                    <?php endif; ?>
+
+                    <div id="reenroll-setup" class="d-none">
+                        <div class="text-center mb-2" id="reenroll-qr"></div>
+                        <div class="text-center mb-2" style="font-size:.78rem;color:#8b949e">
+                            Setup key: <code id="reenroll-key" style="color:#dee2e6;font-size:.82rem;letter-spacing:.05em"></code>
+                        </div>
+                        <div class="mb-2">
+                            <label class="form-label small" for="reenroll-code">Code from the new app</label>
+                            <input type="text" id="reenroll-code" class="form-control form-control-sm text-center" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="123456">
+                        </div>
+                        <button class="btn btn-sm btn-primary" onclick="SEC.confirmReenroll()">
+                            <i class="fa-solid fa-check me-1"></i>Finish setup
+                        </button>
+                        <button class="btn btn-sm btn-outline-secondary" onclick="SEC.cancelReenroll()">Cancel</button>
+                    </div>
+
+                    <div id="reenroll-recovery" class="d-none mt-3">
+                        <div class="small text-warning mb-2">Save these recovery codes now. They will not be shown again. Other sessions were signed out.</div>
+                        <div class="code-grid" id="reenroll-codes"></div>
+                    </div>
                 </div>
             </div>
         </div>
@@ -218,6 +269,56 @@ const SEC = {
     copyFlash() {
         const codes = [...document.querySelectorAll('#flash-codes .recovery-code')].map(el => el.textContent.trim());
         navigator.clipboard.writeText(codes.join('\n')).then(() => NCC.toast('Recovery codes copied', 'success'));
+    },
+    reShow(msg, type = 'danger') {
+        const el = document.getElementById('reenroll-alert');
+        if (!el) return;
+        el.className = `alert alert-${type} py-2`;
+        el.style.fontSize = '.82rem';
+        el.textContent = msg;
+        el.classList.remove('d-none');
+    },
+    async beginReenroll() {
+        const pw = document.getElementById('re-pw').value;
+        const code = document.getElementById('re-code').value.trim();
+        if (!pw || !code) { this.reShow('Enter your password and a code from your current app.', 'warning'); return; }
+        try {
+            const d = await this.post({ action: 'begin_totp_reenroll', current_password: pw, current_code: code });
+            document.getElementById('re-pw').value = '';
+            document.getElementById('re-code').value = '';
+            document.getElementById('reenroll-form').classList.add('d-none');
+            document.getElementById('reenroll-qr').innerHTML = d.qr_svg;
+            document.getElementById('reenroll-key').textContent = d.secret;
+            document.getElementById('reenroll-setup').classList.remove('d-none');
+            this.reShow('Scan the QR code, then enter the 6-digit code from the new app. This setup expires in '
+                + Math.round((d.expires_in || 600) / 60) + ' minutes.', 'info');
+            document.getElementById('reenroll-code').focus();
+        } catch (e) { this.reShow(e.message); }
+    },
+    async confirmReenroll() {
+        const code = document.getElementById('reenroll-code').value.trim();
+        if (!code) { this.reShow('Enter the 6-digit code from the new app.', 'warning'); return; }
+        try {
+            const d = await this.post({ action: 'confirm_totp_reenroll', code });
+            document.getElementById('reenroll-setup').classList.add('d-none');
+            document.getElementById('reenroll-alert').classList.add('d-none');
+            const grid = document.getElementById('reenroll-codes');
+            grid.textContent = '';
+            d.codes.forEach(c => {
+                const el = document.createElement('div');
+                el.className = 'recovery-code';
+                el.textContent = c;
+                grid.appendChild(el);
+            });
+            document.getElementById('reenroll-recovery').classList.remove('d-none');
+            const left = document.getElementById('recovery-left');
+            if (left) left.textContent = d.codes.length;
+            NCC.toast('Authenticator replaced', 'success');
+        } catch (e) { this.reShow(e.message); }
+    },
+    async cancelReenroll() {
+        try { await this.post({ action: 'cancel_totp_reenroll' }); } catch (e) {}
+        location.reload();
     },
     async regenRecovery() {
         const pw = document.getElementById('rec-pw').value;

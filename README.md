@@ -214,7 +214,7 @@ NCC uses automatic versioned migrations. When new features add tables or columns
 1. Open the site in your browser
 2. On first visit you'll see the **account setup** screen
 3. Create the admin username and a password (minimum 10 characters)
-4. Enrol two-factor authentication: scan the QR code (or enter the setup key) in your authenticator app, then enter the 6-digit code
+4. Enrol two-factor authentication: scan the QR code (or enter the setup key) in your authenticator app, then enter the 6-digit code. The QR is generated locally by the server, so it also works on offline deployments
 5. Save the recovery codes shown on the Security page — they are the only way back in if you lose the authenticator
 6. Existing accounts without TOTP are sent through enrolment at their next sign-in (`require_2fa` defaults to `true`)
 
@@ -271,12 +271,12 @@ Existing Nginx installs continue to work after `update.sh`. To migrate:
 
 NCC applies these controls by default:
 
-- **Authentication** — bcrypt password hashes, password policy (min 10 by default), two-step login with TOTP (RFC 6238, SHA-1, 30s, ±1 step), per-step replay protection, hashed single-use recovery codes
+- **Authentication** — bcrypt password hashes, password policy (min 10 by default), two-step login with TOTP (RFC 6238, SHA-1, 30s, ±1 step), per-step replay protection, hashed single-use recovery codes; authenticator replacement from My Account requires the current password plus a current code or recovery code, rotates recovery codes and revokes other sessions
 - **Sessions** — server-side `user_sessions` table with revocation, idle timeout (`session_idle_timeout`, default 2h), absolute lifetime, `HttpOnly`/`SameSite=Lax`/`Secure` cookies when HTTPS, session ID regeneration on login, logout requires POST + CSRF
 - **Brute-force protection** — failed logins are stored in `login_attempts` and throttled per username (`login_max_attempts`) and per IP (`login_max_attempts_ip`) for `login_lock_seconds`; failures do not reveal whether a user exists
 - **2FA reset** — admin action on the Users tab; recovery-code and TOTP secrets are encrypted at rest with the app encryption key
 - **Authorization** — every page and API checks a permission (`require_permission`, `require_permission_api`); Admin has implicit all permissions; Tech/Viewer use the editable `role_permissions` matrix; self-lockout of the last admin is blocked
-- **CSRF and headers** — CSRF tokens on state-changing requests, `Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store` on dynamic pages
+- **CSRF and headers** — CSRF tokens on state-changing requests, `Content-Security-Policy` (the TOTP setup page additionally restricts scripts to same-origin, so no third-party code runs alongside the secret), `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store` on dynamic pages
 - **Reverse proxy trust** — `trusted_proxies` (loopback by default) controls when `X-Forwarded-For`/`X-Forwarded-Proto` are trusted; direct client headers are ignored otherwise
 - **Script host** — exact `.rsc` filenames only, disabled-by-default allowlist (empty = deny all), enable/disable per script, path-safe repo reads, constant-time-free no-shell git operations, audit and fetch logs
 - **Collaborative editor** — HMAC-signed short-lived tokens bound to user/script/permission, origin check, loopback-only process running as the web user with systemd hardening; only PHP writes commits to git
