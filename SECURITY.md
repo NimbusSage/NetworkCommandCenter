@@ -53,6 +53,16 @@ SSH, SMTP, UISP and TOTP secrets are stored encrypted with AES-256-GCM. Values w
 
 State-changing API requests require a POST request, an authenticated session and a valid CSRF token.
 
+### n8n configuration surface
+
+Changing n8n settings from the NCC Integrations tab uses one root-owned helper, `/usr/local/bin/ncc-n8n-config`, through a single sudoers rule that allows the helper with no command-line arguments. The request body is JSON on stdin. Changes to advanced or dangerous catalog settings, custom environment keys, community packages, backups, updates and history require the `integrations.n8n.advanced` permission. Dangerous actions and advanced writes additionally require a fresh 6-digit TOTP code and open a 5-minute step-up window stored in the session.
+
+n8n backups created from the Maintenance panel contain the `/var/lib/n8n/.n8n` data folder and `/etc/n8n/n8n.env`, including `N8N_ENCRYPTION_KEY`. Treat a backup as being as sensitive as the n8n secrets themselves, store downloads accordingly and do not share them. A restore replaces both the data folder and `n8n.env` together; restoring the database alone would break stored credentials.
+
+Approved community packages run arbitrary code inside the n8n process as the `n8n` user and can read n8n credentials and the encryption key. NCC inspects package metadata, pins an exact version and sha512 checksum in the approved list, and lets n8n install and load it as the `n8n` user; NCC never runs npm as root. Pinning reduces accidental version drift; it does not contain a malicious package. A package approved while the npm registry is unreachable must use a manually supplied sha512 checksum and is marked not verified.
+
+Configuration change history stores before/after values with secrets replaced by `***`; secret values cannot be recovered or reverted from history. Service logs returned by the Maintenance panel are read from the `ncc-n8n` journal and can contain workflow data, including payloads passed to nodes.
+
 ### Supported versions
 
 Security fixes are made on the main branch. There are no long-term support branches.
