@@ -229,6 +229,32 @@ require_once __DIR__ . '/../includes/header.php';
 
 </div><!-- /.content-wrapper -->
 
+<div class="modal fade" id="n8n-sudo-modal" tabindex="-1">
+    <div class="modal-dialog modal-sm">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="fa-solid fa-shield-halved me-2"></i>Confirm it is you</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <p class="text-muted small mb-2">
+                    Advanced n8n changes need a fresh second-factor check. Enter the 6-digit code from your
+                    authenticator app, or your account password if two-factor is not enabled.
+                </p>
+                <input type="password" id="n8n-sudo-code" class="form-control form-control-sm"
+                       autocomplete="one-time-code" maxlength="128" placeholder="6-digit code or password">
+                <div id="n8n-sudo-error" class="small text-danger mt-2"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-sm btn-primary" id="n8n-sudo-submit" onclick="N8NADMIN.submitSudo()">
+                    <i class="fa-solid fa-unlock-keyhole me-1"></i>Verify
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <div class="modal fade" id="n8n-review-modal" tabindex="-1">
     <div class="modal-dialog modal-lg">
         <div class="modal-content">

@@ -186,7 +186,8 @@ function auth_clear_session(): void
 {
     unset(
         $_SESSION['user_id'], $_SESSION['username'], $_SESSION['role'],
-        $_SESSION['mfa_ok'], $_SESSION['session_token'], $_SESSION['totp_reenroll']
+        $_SESSION['mfa_ok'], $_SESSION['session_token'], $_SESSION['totp_reenroll'],
+        $_SESSION['n8n_sudo_until']
     );
 }
 

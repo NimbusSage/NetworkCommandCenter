@@ -59,6 +59,7 @@ const N8NCFG = {
         if (typeof N8NADMIN !== 'undefined') {
             N8NADMIN.render(d.settings || {});
         }
+        this._renderEnv(d);
 
         const m = d.smtp || {};
         const smtpBadge = document.getElementById('n8n-smtp-badge');
@@ -75,6 +76,78 @@ const N8NCFG = {
         document.getElementById('n8n-smtp-pass-note').textContent = m.password_set
             ? 'A password is saved. Leave blank to keep it, or enter a new one to replace it.'
             : 'Leave blank for no password.';
+    },
+
+    _renderEnv(d) {
+        const list = document.getElementById('n8n-custom-list');
+        if (list) {
+            const rows = Array.isArray(d.custom) ? d.custom : [];
+            if (!rows.length) {
+                list.innerHTML = '<div class="text-muted small">No custom keys yet.</div>';
+            } else {
+                list.innerHTML = rows.map(row => {
+                    const key = this._esc(row.key);
+                    const secretBadge = row.secret
+                        ? '<span class="badge bg-warning text-dark ms-1" style="font-size:.64rem">Secret</span>'
+                        : '';
+                    const missingBadge = row.present === false
+                        ? '<span class="badge bg-secondary ms-1" style="font-size:.64rem">Not in env file</span>'
+                        : '';
+                    const value = row.secret
+                        ? '<span class="text-muted small">Set (write-only)</span>'
+                        : '<code class="small" style="word-break:break-all">' + this._esc(row.value) + '</code>';
+                    const canEdit = document.getElementById('n8n-custom-add-btn');
+                    const remove = canEdit
+                        ? `<button type="button" class="btn btn-xs btn-outline-danger" title="Remove custom key"
+                                onclick="N8NCFG.removeCustomKey(${this._js(row.key)})"><i class="fa-solid fa-trash"></i></button>`
+                        : '';
+                    return `<div class="d-flex align-items-center justify-content-between gap-2 py-2 border-bottom">
+                        <div class="min-width-0">
+                            <div><code class="small">${key}</code>${secretBadge}${missingBadge}</div>
+                            <div class="mt-1">${value}</div>
+                        </div>
+                        <div class="flex-shrink-0">${remove}</div>
+                    </div>`;
+                }).join('');
+            }
+        }
+        const unmanaged = document.getElementById('n8n-unmanaged-list');
+        if (unmanaged) {
+            const keys = Array.isArray(d.unmanaged) ? d.unmanaged : [];
+            unmanaged.innerHTML = keys.length
+                ? keys.map(k => `<code class="small me-2 d-inline-block">${this._esc(k)}</code>`).join('')
+                : 'None.';
+        }
+    },
+
+    addCustomKey() {
+        const keyEl = document.getElementById('n8n-custom-key');
+        const valEl = document.getElementById('n8n-custom-value');
+        const secEl = document.getElementById('n8n-custom-secret');
+        const result = document.getElementById('n8n-custom-result');
+        if (!keyEl || !valEl) return;
+        const key = keyEl.value.trim();
+        if (!/^[A-Z][A-Z0-9_]{1,63}$/.test(key)) {
+            NCC.toast('Custom key must be 2 to 64 uppercase letters, digits or underscores.', 'warn');
+            return;
+        }
+        const payload = { custom: { [key]: valEl.value } };
+        if (secEl && secEl.checked) payload.secret_keys = [key];
+        if (result) result.textContent = '';
+        N8NADMIN.requestAdvanced(payload, 'Custom key saved. n8n restarted and is healthy.', async () => {
+            keyEl.value = '';
+            valEl.value = '';
+            if (secEl) secEl.checked = false;
+            await N8NCFG.load();
+        });
+    },
+
+    removeCustomKey(key) {
+        if (!confirm('Remove custom key ' + key + ' from n8n.env and restart n8n?')) return;
+        N8NADMIN.requestAdvanced({ custom: { [key]: null } },
+            'Custom key removed. n8n restarted and is healthy.', async () => {
+                await N8NCFG.load();
+            });
     },
 
     async saveSmtp() {
@@ -150,6 +223,10 @@ const N8NCFG = {
         if (!url || url === '—') return;
         NCC.copyToClipboard(url);
     },
+
+    _js(v) {
+        return this._esc(JSON.stringify(String(v ?? '')));
+    },
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -166,6 +243,8 @@ const N8NADMIN = {
             .replace(/&/g, '&amp;').replace(/</g, '&lt;')
             .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     },
+
+    _js(v) { return this._esc(JSON.stringify(String(v ?? ''))); },
 
     _isSecretKey(key) {
         return /(_PASS|_TOKEN|_KEY|_SECRET)$/.test(key);
@@ -243,13 +322,17 @@ const N8NADMIN = {
 
     collectChanges() {
         const current = this.collect();
+        const tiers = {};
+        document.querySelectorAll('[data-n8n-key]').forEach(el => {
+            tiers[el.dataset.n8nKey] = el.dataset.n8nTier || 'safe';
+        });
         const changes = [];
         for (const [key, value] of Object.entries(current)) {
             const old = Object.prototype.hasOwnProperty.call(this._initial, key)
                 ? this._initial[key]
                 : '';
             if (value !== old) {
-                changes.push({ key, old, new: value });
+                changes.push({ key, old, new: value, tier: tiers[key] || 'safe' });
             }
         }
         return changes;
@@ -296,17 +379,29 @@ const N8NADMIN = {
 
     async apply() {
         if (!this._pending || !this._pending.length) return;
+        for (const c of this._pending) {
+            if (c.tier === 'dangerous') {
+                const typed = prompt('This is a dangerous change. Type ' + c.key + ' to confirm.');
+                if (typed !== c.key) {
+                    NCC.toast('Confirmation did not match. Nothing was saved.', 'warn');
+                    return;
+                }
+            }
+        }
         const settings = {};
-        for (const c of this._pending) settings[c.key] = c.new;
+        let needsAdvanced = false;
+        for (const c of this._pending) {
+            settings[c.key] = c.new;
+            if (c.tier === 'advanced' || c.tier === 'dangerous') needsAdvanced = true;
+        }
         const btn = document.getElementById('n8n-review-apply');
         const old = btn ? btn.innerHTML : '';
         if (btn) {
             btn.disabled = true;
             btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Applying…';
         }
-        try {
-            const res = await NCC.api('/api/n8n.php?action=save_settings', 'POST', { settings });
-            if (res && res.ok === false) throw new Error(res.error || 'Could not save n8n settings.');
+        const action = needsAdvanced ? 'save_advanced' : 'save_settings';
+        this._postWrite(action, { settings }, async () => {
             const modalEl = document.getElementById('n8n-review-modal');
             if (modalEl && typeof bootstrap !== 'undefined') {
                 bootstrap.Modal.getOrCreateInstance(modalEl).hide();
@@ -314,8 +409,84 @@ const N8NADMIN = {
             this._pending = null;
             NCC.toast('n8n settings saved. n8n restarted and is healthy.', 'success');
             await N8NCFG.load();
+        }, () => {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = old;
+            }
+        });
+    },
+
+    requestAdvanced(payload, successMessage, onDone) {
+        this._postWrite('save_advanced', payload, async (res) => {
+            NCC.toast(successMessage || 'Saved.', 'success');
+            if (onDone) await onDone(res);
+        });
+    },
+
+    _postWrite(action, payload, onSuccess, onFailure) {
+        const finish = () => { if (onFailure) onFailure(); };
+        NCC.api('/api/n8n.php?action=' + action, 'POST', payload)
+            .then(async (res) => {
+                if (res && res.ok === false) throw new Error(res.error || 'Request failed.');
+                await onSuccess(res);
+                finish();
+            })
+            .catch((e) => {
+                const msg = String(e && e.message ? e.message : 'Request failed.');
+                if (msg.toLowerCase().includes('second factor')) {
+                    this._afterSudo = () => this._postWrite(action, payload, onSuccess, onFailure);
+                    finish();
+                    this._openSudo();
+                    return;
+                }
+                finish();
+                NCC.toast(msg, 'error');
+            });
+    },
+
+    _openSudo() {
+        const review = document.getElementById('n8n-review-modal');
+        if (review && typeof bootstrap !== 'undefined') {
+            const inst = bootstrap.Modal.getInstance(review);
+            if (inst) inst.hide();
+        }
+        const input = document.getElementById('n8n-sudo-code');
+        const err = document.getElementById('n8n-sudo-error');
+        if (input) input.value = '';
+        if (err) err.textContent = '';
+        const modalEl = document.getElementById('n8n-sudo-modal');
+        if (modalEl && typeof bootstrap !== 'undefined') {
+            bootstrap.Modal.getOrCreateInstance(modalEl).show();
+            modalEl.addEventListener('shown.bs.modal', () => { if (input) input.focus(); }, { once: true });
+        }
+    },
+
+    async submitSudo() {
+        const input = document.getElementById('n8n-sudo-code');
+        const err = document.getElementById('n8n-sudo-error');
+        const btn = document.getElementById('n8n-sudo-submit');
+        const code = input ? input.value.trim() : '';
+        if (!code) {
+            if (err) err.textContent = 'Enter a 6-digit code.';
+            return;
+        }
+        const old = btn ? btn.innerHTML : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Verifying…';
+        }
+        try {
+            await NCC.api('/api/n8n.php?action=verify_2fa', 'POST', { code });
+            const modalEl = document.getElementById('n8n-sudo-modal');
+            if (modalEl && typeof bootstrap !== 'undefined') {
+                bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+            }
+            const cb = this._afterSudo;
+            this._afterSudo = null;
+            if (cb) cb();
         } catch (e) {
-            NCC.toast(e.message, 'error');
+            if (err) err.textContent = e.message || 'Verification failed.';
         } finally {
             if (btn) {
                 btn.disabled = false;

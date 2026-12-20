@@ -27,7 +27,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $action = $_GET['action'] ?? '';
-$write_actions = ['save_settings', 'save_smtp', 'clear_smtp', 'test_email'];
+$write_actions = ['save_settings', 'save_advanced', 'save_smtp', 'clear_smtp', 'test_email', 'verify_2fa'];
 if (in_array($action, $write_actions, true)) {
     api_require_method('POST');
 }
@@ -58,6 +58,100 @@ try {
             }
             ncc_audit('integrations.n8n_settings_updated', 'n8n', ['keys' => array_keys($settings)]);
             echo json_encode($res);
+            break;
+        }
+
+        case 'save_advanced': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $settings = [];
+            if (isset($body['settings']) && is_array($body['settings']) && $body['settings']) {
+                $settings = n8n_validate_settings($body['settings'], 'dangerous');
+            }
+            $custom = [];
+            $raw_custom = $body['custom'] ?? [];
+            if (!is_array($raw_custom)) {
+                throw new InvalidArgumentException('custom must be an object.');
+            }
+            foreach ($raw_custom as $raw_key => $raw_value) {
+                $key = n8n_validate_custom_key((string)$raw_key);
+                if ($raw_value === null) {
+                    $custom[$key] = null;
+                } else {
+                    $custom[$key] = n8n_validate_custom_value($raw_value, false);
+                }
+            }
+            $secret_keys = [];
+            $raw_secret = $body['secret_keys'] ?? [];
+            if (!is_array($raw_secret)) {
+                throw new InvalidArgumentException('secret_keys must be a list.');
+            }
+            foreach ($raw_secret as $raw_key) {
+                $key = n8n_validate_custom_key((string)$raw_key);
+                if (!array_key_exists($key, $custom) || $custom[$key] === null) {
+                    throw new InvalidArgumentException('A secret flag must belong to a custom key being set.');
+                }
+                if (!in_array($key, $secret_keys, true)) {
+                    $secret_keys[] = $key;
+                }
+            }
+            if (!$settings && !$custom) {
+                throw new InvalidArgumentException('No settings were provided.');
+            }
+            $helper_payload = ['action' => 'apply'];
+            if ($settings) {
+                $helper_payload['settings'] = $settings;
+            }
+            if ($custom) {
+                $helper_payload['custom'] = $custom;
+                if ($secret_keys) {
+                    $helper_payload['secret_keys'] = $secret_keys;
+                }
+            }
+            $res = n8n_helper_call($helper_payload);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not save n8n settings.']);
+                break;
+            }
+            ncc_audit('integrations.n8n_advanced_updated', 'n8n', [
+                'keys' => array_keys($settings),
+                'custom_keys' => array_keys($custom),
+            ]);
+            echo json_encode($res);
+            break;
+        }
+
+        case 'verify_2fa': {
+            require_permission_api('integrations.n8n.advanced');
+            $code = $body['code'] ?? '';
+            if (is_array($code) || is_object($code)) {
+                $code = '';
+            }
+            $result = n8n_sudo_grant($code);
+            if (empty($result['ok'])) {
+                http_response_code(400);
+                echo json_encode(['ok' => false, 'error' => $result['error'] ?? 'Verification failed.']);
+                break;
+            }
+            ncc_audit('integrations.n8n_sudo_granted', 'n8n');
+            echo json_encode(['ok' => true]);
+            break;
+        }
+
+        case 'custom_keys': {
+            require_permission_api('integrations.n8n.advanced');
+            $res = n8n_helper_call(['action' => 'status']);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not read custom keys.']);
+                break;
+            }
+            echo json_encode([
+                'ok' => true,
+                'custom' => $res['custom'] ?? [],
+                'unmanaged' => $res['unmanaged'] ?? [],
+            ]);
             break;
         }
 
@@ -113,6 +207,9 @@ try {
             http_response_code(400);
             echo json_encode(['error' => 'Unknown action.']);
     }
+} catch (NccSudoRequired $e) {
+    http_response_code(403);
+    echo json_encode(['error' => $e->getMessage(), 'code' => 'sudo_required']);
 } catch (InvalidArgumentException $e) {
     http_response_code(400);
     echo json_encode(['error' => $e->getMessage()]);

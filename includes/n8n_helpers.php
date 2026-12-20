@@ -12,6 +12,10 @@
 const NCC_N8N_HELPER = '/usr/local/bin/ncc-n8n-config';
 const NCC_N8N_SUDO = '/usr/bin/sudo';
 
+require_once __DIR__ . '/n8n_catalog.php';
+
+class NccSudoRequired extends RuntimeException {}
+
 /** True when the root helper and sudo are installed. */
 function n8n_helper_available(): bool
 {
@@ -299,10 +303,153 @@ function n8n_embed_url_for_request(string $configured, ?string $requestHost = nu
     }
     if (!empty($parts['path'])) {
         $path = '/' . ltrim((string)$parts['path'], '/');
-        if (preg_match('/[\x00-\x20\x7F"\'<>\\]/', $path)) {
+        if (preg_match('/[\x00-\x20\x7F"\'<>\\\\]/', $path)) {
             return $configured;
         }
         $url .= $path;
     }
     return rtrim($url, '/');
+}
+
+/**
+ * Validate a custom environment key name. Mirror of the root helper rules;
+ * the helper re-checks everything before writing.
+ */
+function n8n_validate_custom_key(string $key): string
+{
+    if (!preg_match('/^[A-Z][A-Z0-9_]{1,63}$/', $key)) {
+        throw new InvalidArgumentException('Custom key must be 2 to 64 uppercase letters, digits or underscores.');
+    }
+    if ($key === 'TZ') {
+        return $key;
+    }
+    $special = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'];
+    $prefixOk = str_starts_with($key, 'N8N_')
+        || str_starts_with($key, 'GENERIC_')
+        || str_starts_with($key, 'EXECUTIONS_');
+    if (!$prefixOk && !in_array($key, $special, true)) {
+        throw new InvalidArgumentException('Custom keys must start with N8N_, GENERIC_ or EXECUTIONS_, or be TZ or an approved proxy key.');
+    }
+    if (str_ends_with($key, '_FILE')) {
+        throw new InvalidArgumentException('Keys ending in _FILE are not allowed.');
+    }
+    if (str_starts_with($key, 'NPM_CONFIG_')) {
+        throw new InvalidArgumentException('NPM_CONFIG_ keys are not allowed.');
+    }
+    $reserved = [
+        'NODE_OPTIONS', 'PATH', 'HOME', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'PYTHONPATH',
+        'BASH_ENV', 'ENV', 'SHELL', 'IFS', 'N8N_CONFIG_FILES', 'NODES_EXCLUDE', 'NODES_INCLUDE',
+        'N8N_EMAIL_MODE', 'N8N_SMTP_HOST', 'N8N_SMTP_PORT', 'N8N_SMTP_SSL', 'N8N_SMTP_STARTTLS',
+        'N8N_SMTP_USER', 'N8N_SMTP_PASS', 'N8N_SMTP_SENDER',
+        'N8N_COMMUNITY_PACKAGES', 'N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV',
+    ];
+    if (in_array($key, $reserved, true) || n8n_catalog_entry($key) !== null) {
+        throw new InvalidArgumentException($key . ' is reserved or managed by the settings catalog.');
+    }
+    return $key;
+}
+
+/** Validate a custom environment value. Never logs or echoes the value. */
+function n8n_validate_custom_value($value, bool $secret): string
+{
+    if (is_bool($value) || is_array($value) || is_object($value) || $value === null) {
+        throw new InvalidArgumentException('Custom value must be text.');
+    }
+    if (!is_string($value) && !is_numeric($value)) {
+        throw new InvalidArgumentException('Custom value must be text.');
+    }
+    $value = (string)$value;
+    if (strlen($value) > 4096) {
+        throw new InvalidArgumentException('Custom value is too long (max 4096 characters).');
+    }
+    if (preg_match('/[\x00-\x1F\x7F]/', $value)) {
+        throw new InvalidArgumentException('Custom value contains control characters or newlines.');
+    }
+    return $value;
+}
+
+/** True while the current session is inside the 5-minute re-auth window. */
+function n8n_sudo_active(?int $now = null): bool
+{
+    $now = $now ?? time();
+    $until = (int)($_SESSION['n8n_sudo_until'] ?? 0);
+    return $until > $now;
+}
+
+/**
+ * Verify a TOTP code (or the account password when TOTP is not enabled) and
+ * open a 5-minute sudo window. Returns ['ok' => bool, 'error' => string].
+ */
+function n8n_sudo_grant($code, ?int $now = null): array
+{
+    $now = $now ?? time();
+    if (is_int($code)) {
+        $code = (string)$code;
+    }
+    if (!is_string($code)) {
+        return ['ok' => false, 'error' => 'Enter a 6-digit code.'];
+    }
+    $code = trim($code);
+    if ($code === '' || $code === '0') {
+        return ['ok' => false, 'error' => 'Enter a 6-digit code.'];
+    }
+    $userId = function_exists('get_current_user_id') ? get_current_user_id() : (int)($_SESSION['user_id'] ?? 0);
+    if ($userId <= 0) {
+        return ['ok' => false, 'error' => 'Sign in again to continue.'];
+    }
+    try {
+        $db = get_db();
+        $stmt = $db->prepare(
+            'SELECT id, totp_enabled, totp_secret_encrypted, totp_last_step, password_hash
+             FROM users WHERE id = :id AND disabled = 0 LIMIT 1'
+        );
+        $stmt->bindValue(':id', $userId, SQLITE3_INTEGER);
+        $user = $stmt->execute()->fetchArray(SQLITE3_ASSOC);
+    } catch (Throwable $e) {
+        return ['ok' => false, 'error' => 'Could not verify the code right now.'];
+    }
+    if (!$user) {
+        return ['ok' => false, 'error' => 'Sign in again to continue.'];
+    }
+    if ((int)$user['totp_enabled'] === 1) {
+        if (!preg_match('/^\d{6}$/', $code)) {
+            return ['ok' => false, 'error' => 'Enter a 6-digit code.'];
+        }
+        require_once __DIR__ . '/totp.php';
+        require_once __DIR__ . '/crypto.php';
+        $secret = '';
+        try {
+            $secret = decrypt_value((string)$user['totp_secret_encrypted']);
+        } catch (Throwable $e) {
+            $secret = '';
+        }
+        if ($secret === '') {
+            return ['ok' => false, 'error' => 'Two-factor authentication is not configured.'];
+        }
+        $res = totp_verify($secret, $code, (int)$user['totp_last_step'], 1, $now);
+        if (empty($res['ok'])) {
+            return ['ok' => false, 'error' => 'That code was not accepted.'];
+        }
+        try {
+            $upd = $db->prepare('UPDATE users SET totp_last_step = :s WHERE id = :id');
+            $upd->bindValue(':s', (int)$res['step'], SQLITE3_INTEGER);
+            $upd->bindValue(':id', (int)$user['id'], SQLITE3_INTEGER);
+            $upd->execute();
+        } catch (Throwable $e) {
+        }
+    } else {
+        if (!password_verify($code, (string)$user['password_hash'])) {
+            return ['ok' => false, 'error' => 'Password was not accepted.'];
+        }
+    }
+    $_SESSION['n8n_sudo_until'] = $now + 300;
+    return ['ok' => true, 'error' => ''];
+}
+
+/** Throw NccSudoRequired unless the session is inside the sudo window. */
+function n8n_require_sudo(): void
+{
+    if (!n8n_sudo_active()) {
+        throw new NccSudoRequired('Verify your second factor to continue.');
+    }
 }

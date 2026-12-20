@@ -40,8 +40,24 @@ CATALOG_PATH = os.environ.get("NCC_N8N_CATALOG") or "/usr/local/lib/ncc/n8n-sett
 LOCK_PATH = "/run/lock/ncc-n8n-config.lock"
 LAST_RESTART_PATH = "/run/lock/ncc-n8n-config.last-restart"
 HISTORY_DIR = "/var/lib/ncc/n8n-history"
+CUSTOM_META_PATH = "/var/lib/ncc/n8n-custom-keys.json"
 RESTART_COOLDOWN = 10
 HISTORY_KEEP = 50
+CUSTOM_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+CUSTOM_SPECIAL_KEYS = {"TZ", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+CUSTOM_RESERVED_KEYS = {
+    "NODE_OPTIONS", "PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH",
+    "BASH_ENV", "ENV", "SHELL", "IFS", "N8N_CONFIG_FILES", "NODES_EXCLUDE", "NODES_INCLUDE",
+    "N8N_EMAIL_MODE", "N8N_SMTP_HOST", "N8N_SMTP_PORT", "N8N_SMTP_SSL", "N8N_SMTP_STARTTLS",
+    "N8N_SMTP_USER", "N8N_SMTP_PASS", "N8N_SMTP_SENDER",
+    "N8N_COMMUNITY_PACKAGES", "N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV",
+}
+INTERNAL_ENV_KEYS = {
+    "N8N_EMAIL_MODE", "N8N_SMTP_HOST", "N8N_SMTP_PORT", "N8N_SMTP_SSL", "N8N_SMTP_STARTTLS",
+    "N8N_SMTP_USER", "N8N_SMTP_PASS", "N8N_SMTP_SENDER",
+    "N8N_COMMUNITY_PACKAGES", "N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV",
+}
+_ACTIVE_SECRET_KEYS = set()
 TIER_RANK = {"safe": 0, "advanced": 1, "dangerous": 2, "locked": 99}
 UNPRIVILEGED_ACTIONS = {"catalog_hash", "validate"}
 ENCRYPTIONS = {"ssl", "starttls", "none"}
@@ -217,6 +233,70 @@ def validate_settings(raw, min_tier="safe"):
     return out
 
 
+def validate_custom_key(key):
+    if not isinstance(key, str) or not CUSTOM_KEY_RE.fullmatch(key):
+        raise ConfigError("Custom key must be 2 to 64 uppercase letters, digits or underscores.")
+    if key == "TZ":
+        return key
+    prefix_ok = key.startswith(("N8N_", "GENERIC_", "EXECUTIONS_"))
+    if not prefix_ok and key not in CUSTOM_SPECIAL_KEYS:
+        raise ConfigError("Custom keys must start with N8N_, GENERIC_ or EXECUTIONS_, or be TZ or an approved proxy key.")
+    if key.endswith("_FILE"):
+        raise ConfigError("Keys ending in _FILE are not allowed.")
+    if key.startswith("NPM_CONFIG_"):
+        raise ConfigError("NPM_CONFIG_ keys are not allowed.")
+    if key in CUSTOM_RESERVED_KEYS or key in load_catalog():
+        raise ConfigError(f"{key} is reserved or managed by the settings catalog.")
+    return key
+
+
+def validate_custom_value(value):
+    if isinstance(value, bool) or isinstance(value, (list, dict)) or value is None:
+        raise ConfigError("Custom value must be text.")
+    if not isinstance(value, (str, int, float)):
+        raise ConfigError("Custom value must be text.")
+    value = str(value)
+    if len(value) > 4096:
+        raise ConfigError("Custom value is too long (max 4096 characters).")
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise ConfigError("Custom value contains control characters or newlines.")
+    return value
+
+
+def load_custom_meta():
+    try:
+        with open(CUSTOM_META_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for key, meta in data.items():
+        if isinstance(key, str) and isinstance(meta, dict):
+            out[key] = {"secret": bool(meta.get("secret"))}
+    return out
+
+
+def save_custom_meta(meta):
+    directory = os.path.dirname(CUSTOM_META_PATH)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".n8n-custom-keys.", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, CUSTOM_META_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def selftest_checks():
     checks = []
 
@@ -258,9 +338,20 @@ def selftest_checks():
         expect_error(lambda: verify_effective({"N8N_LOG_LEVEL": "debug"}, {"N8N_LOG_LEVEL": "info"}))
         verify_effective({"N8N_LOG_LEVEL": "debug"}, {"N8N_LOG_LEVEL": "debug"})
 
+    def check_custom():
+        if validate_custom_key("N8N_FOO_BAR") != "N8N_FOO_BAR":
+            raise AssertionError("valid custom key rejected")
+        if validate_custom_key("TZ") != "TZ":
+            raise AssertionError("TZ rejected")
+        expect_error(lambda: validate_custom_key("NODE_OPTIONS"))
+        expect_error(lambda: validate_custom_key("N8N_FOO_FILE"))
+        expect_error(lambda: validate_custom_key("N8N_ENCRYPTION_KEY"))
+        expect_error(lambda: validate_custom_value("a\nb"))
+
     check("parse_environ", check_environ)
     check("mask_changes", check_mask)
     check("verify_effective_mismatch", check_verify)
+    check("custom_key_rules", check_custom)
     return checks
 
 
@@ -278,8 +369,12 @@ def parse_environ(blob):
 
 
 def is_secret_key(key):
+    if key in _ACTIVE_SECRET_KEYS:
+        return True
     entry = load_catalog().get(key)
     if entry and entry.get("secret") is True:
+        return True
+    if load_custom_meta().get(key, {}).get("secret"):
         return True
     return key.endswith(("_PASS", "_TOKEN", "_KEY", "_SECRET"))
 
@@ -591,6 +686,19 @@ def status_payload(values):
     host = values.get("N8N_SMTP_HOST", "")
     editor = values.get("N8N_EDITOR_BASE_URL", "")
     redirect = (editor.rstrip("/") + "/rest/oauth2-credential/callback") if editor else ""
+    meta = load_custom_meta()
+    custom_list = []
+    for key, info in meta.items():
+        secret = bool(info.get("secret")) or key.endswith(("_PASS", "_TOKEN", "_KEY", "_SECRET"))
+        present = key in values
+        custom_list.append({
+            "key": key,
+            "secret": secret,
+            "present": present,
+            "value": "" if (secret or not present) else values[key],
+        })
+    known = set(load_catalog().keys()) | INTERNAL_ENV_KEYS
+    unmanaged = sorted(k for k in values if k not in known and k not in meta)
     return {
         "ok": True,
         "installed": True,
@@ -600,6 +708,8 @@ def status_payload(values):
         "webhook_url": values.get("N8N_WEBHOOK_URL", "").rstrip("/"),
         "oauth_redirect_url": redirect,
         "settings": settings,
+        "custom": custom_list,
+        "unmanaged": unmanaged,
         "smtp": {
             "configured": bool(host),
             "host": host,
@@ -668,6 +778,8 @@ def _do_apply(payload):
     with open(ENV_PATH, "r", encoding="utf-8") as fh:
         old_text = fh.read()
     updates = {}
+    custom_updates = {}
+    requested_secret = set()
     if payload.get("clear_smtp") is True:
         for key in (
             "N8N_EMAIL_MODE", "N8N_SMTP_HOST", "N8N_SMTP_PORT", "N8N_SMTP_SSL",
@@ -675,9 +787,30 @@ def _do_apply(payload):
         ):
             updates[key] = None
     if "settings" in payload:
-        updates.update(validate_settings(payload["settings"]))
+        updates.update(validate_settings(payload["settings"], "dangerous"))
     if "smtp" in payload and payload.get("clear_smtp") is not True:
         updates.update(validate_smtp(payload["smtp"], values))
+    if "custom" in payload:
+        raw_custom = payload["custom"]
+        if not isinstance(raw_custom, dict):
+            raise ConfigError("custom must be an object.")
+        for raw_key, raw_value in raw_custom.items():
+            key = validate_custom_key(raw_key)
+            if raw_value is None:
+                updates[key] = None
+                custom_updates[key] = None
+            else:
+                value = validate_custom_value(raw_value)
+                updates[key] = value
+                custom_updates[key] = value
+    if "secret_keys" in payload:
+        raw_secret = payload["secret_keys"]
+        if not isinstance(raw_secret, list):
+            raise ConfigError("secret_keys must be a list.")
+        for raw_key in raw_secret:
+            requested_secret.add(validate_custom_key(raw_key))
+    for key in requested_secret:
+        _ACTIVE_SECRET_KEYS.add(key)
     if not updates:
         raise ConfigError("No settings were provided.")
     changes = []
@@ -715,6 +848,22 @@ def _do_apply(payload):
                 os.unlink(backup)
             except OSError:
                 pass
+    if custom_updates:
+        meta = load_custom_meta()
+        for key, value in custom_updates.items():
+            if value is None:
+                meta.pop(key, None)
+            else:
+                secret = (
+                    key in requested_secret
+                    or meta.get(key, {}).get("secret") is True
+                    or key.endswith(("_PASS", "_TOKEN", "_KEY", "_SECRET"))
+                )
+                meta[key] = {"secret": bool(secret)}
+        try:
+            save_custom_meta(meta)
+        except OSError:
+            pass
     result = status_payload(read_env())
     result["restarted"] = restarted
     result["changed"] = mask_changes(changes)
