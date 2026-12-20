@@ -62,11 +62,26 @@ require_once __DIR__ . '/../includes/header.php';
     </div><!-- /#integ-tab-uisp -->
 
     <!-- n8n tab -->
+    <?php
+    $n8n_values = [];
+    $n8n_can_advanced = user_can('integrations.n8n.advanced');
+    $n8n_sub_tabs = [
+        'overview' => ['Overview', 'fa-circle-info'],
+        'email' => ['Email', 'fa-envelope'],
+        'runtime' => ['Runtime', 'fa-sliders'],
+        'security' => ['Security', 'fa-shield-halved'],
+        'nodes' => ['Nodes', 'fa-puzzle-piece'],
+        'packages' => ['Packages', 'fa-box-open'],
+        'environment' => ['Environment', 'fa-terminal'],
+        'maintenance' => ['Maintenance', 'fa-screwdriver-wrench'],
+        'activity' => ['Activity', 'fa-clock-rotate-left'],
+    ];
+    ?>
     <div id="integ-tab-n8n" class="d-none">
         <div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
             <div>
                 <h5 class="mb-0 fw-semibold"><i class="fa-solid fa-robot me-2 text-primary"></i>n8n Server</h5>
-                <div class="text-muted small">Configure the local n8n service's email, OAuth redirect and safe runtime settings</div>
+                <div class="text-muted small">Configure the local n8n service's email, runtime, security, nodes, packages and maintenance</div>
             </div>
             <button class="btn btn-sm btn-outline-secondary" onclick="N8NCFG.load(true)">
                 <i class="fa-solid fa-rotate me-1"></i>Refresh
@@ -75,159 +90,173 @@ require_once __DIR__ . '/../includes/header.php';
 
         <div id="n8n-alert" class="alert alert-warning py-2 d-none" style="font-size:.82rem"></div>
 
-        <div class="ncc-card mb-3">
-            <div class="ncc-card-body">
-                <h6 class="fw-semibold mb-3"><i class="fa-solid fa-circle-info me-1"></i>Service and endpoints</h6>
-                <div class="row g-3 small">
-                    <div class="col-md-4">
-                        <div class="text-muted" style="font-size:.72rem">Service</div>
-                        <div><span id="n8n-svc-badge" class="badge bg-secondary">Checking…</span> <span id="n8n-version" class="text-muted"></span></div>
-                    </div>
-                    <div class="col-md-8">
-                        <div class="text-muted" style="font-size:.72rem">Private editor URL (embed this only on the private network)</div>
-                        <div><code id="n8n-editor-url" style="word-break:break-all">—</code></div>
-                    </div>
-                    <div class="col-md-8">
-                        <div class="text-muted" style="font-size:.72rem">Public webhook URL (webhooks and forms only)</div>
-                        <div><code id="n8n-webhook-url" style="word-break:break-all">—</code></div>
-                    </div>
-                    <div class="col-md-12">
-                        <div class="text-muted" style="font-size:.72rem">Google OAuth redirect URL (add this exact URL to your Google Cloud OAuth client)</div>
-                        <div class="d-flex align-items-center gap-2">
-                            <code id="n8n-oauth-url" style="word-break:break-all">—</code>
-                            <button class="btn btn-xs btn-outline-secondary" type="button" onclick="N8NCFG.copyOauth()" title="Copy redirect URL">
-                                <i class="fa-solid fa-copy"></i>
-                            </button>
+        <ul class="nav nav-pills mb-3 flex-wrap gap-1" id="n8n-subnav" role="navigation">
+            <?php foreach ($n8n_sub_tabs as $n8n_sub_key => [$n8n_sub_label, $n8n_sub_icon]): ?>
+                <li class="nav-item">
+                    <button type="button" class="nav-link n8n-sub-btn py-1 px-2 small<?= $n8n_sub_key === 'overview' ? ' active' : '' ?>"
+                            data-n8n-sub="<?= htmlspecialchars($n8n_sub_key, ENT_QUOTES, 'UTF-8') ?>"
+                            onclick="N8NCFG.switchSub('<?= htmlspecialchars($n8n_sub_key, ENT_QUOTES, 'UTF-8') ?>')">
+                        <i class="fa-solid <?= htmlspecialchars($n8n_sub_icon, ENT_QUOTES, 'UTF-8') ?> me-1"></i><?= htmlspecialchars($n8n_sub_label, ENT_QUOTES, 'UTF-8') ?>
+                    </button>
+                </li>
+            <?php endforeach; ?>
+        </ul>
+
+        <div class="n8n-subpanel" data-n8n-panel="overview">
+            <div class="ncc-card mb-3">
+                <div class="ncc-card-body">
+                    <h6 class="fw-semibold mb-3"><i class="fa-solid fa-circle-info me-1"></i>Service and endpoints</h6>
+                    <div class="row g-3 small">
+                        <div class="col-md-4">
+                            <div class="text-muted" style="font-size:.72rem">Service</div>
+                            <div><span id="n8n-svc-badge" class="badge bg-secondary">Checking…</span> <span id="n8n-version" class="text-muted"></span></div>
                         </div>
-                        <div class="form-text text-muted" style="font-size:.74rem">
-                            This URL follows the private editor host. If you move the editor to a private DNS name, use the same host name for NCC and the editor (for example <code>https://ncc.example.com</code> and <code>https://ncc.example.com:9443</code>) so the n8n login cookie stays first-party inside the Automations tab.
+                        <div class="col-md-8">
+                            <div class="text-muted" style="font-size:.72rem">Private editor URL (embed this only on the private network)</div>
+                            <div><code id="n8n-editor-url" style="word-break:break-all">—</code></div>
+                        </div>
+                        <div class="col-md-8">
+                            <div class="text-muted" style="font-size:.72rem">Public webhook URL (webhooks and forms only)</div>
+                            <div><code id="n8n-webhook-url" style="word-break:break-all">—</code></div>
+                        </div>
+                        <div class="col-md-12">
+                            <div class="text-muted" style="font-size:.72rem">Google OAuth redirect URL (add this exact URL to your Google Cloud OAuth client)</div>
+                            <div class="d-flex align-items-center gap-2">
+                                <code id="n8n-oauth-url" style="word-break:break-all">—</code>
+                                <button class="btn btn-xs btn-outline-secondary" type="button" onclick="N8NCFG.copyOauth()" title="Copy redirect URL">
+                                    <i class="fa-solid fa-copy"></i>
+                                </button>
+                            </div>
+                            <div class="form-text text-muted" style="font-size:.74rem">
+                                This URL follows the private editor host. If you move the editor to a private DNS name, use the same host name for NCC and the editor (for example <code>https://ncc.example.com</code> and <code>https://ncc.example.com:9443</code>) so the n8n login cookie stays first-party inside the Automations tab.
+                            </div>
                         </div>
                     </div>
                 </div>
             </div>
         </div>
 
-        <div class="ncc-card mb-3">
-            <div class="ncc-card-body">
-                <div class="d-flex align-items-center justify-content-between mb-2 flex-wrap gap-2">
-                    <h6 class="fw-semibold mb-0"><i class="fa-solid fa-envelope me-1"></i>Server email (SMTP)</h6>
-                    <span id="n8n-smtp-badge" class="badge bg-secondary">Not configured</span>
+        <div class="n8n-subpanel d-none" data-n8n-panel="email">
+            <div class="ncc-card mb-3">
+                <div class="ncc-card-body">
+                    <div class="d-flex align-items-center justify-content-between mb-2 flex-wrap gap-2">
+                        <h6 class="fw-semibold mb-0"><i class="fa-solid fa-envelope me-1"></i>Server email (SMTP)</h6>
+                        <span id="n8n-smtp-badge" class="badge bg-secondary">Not configured</span>
+                    </div>
+                    <p class="text-muted" style="font-size:.78rem;">
+                        n8n uses this to email people from the server itself (password reset, user invites, workflow failure alerts).
+                        It does not change workflow Email nodes: add an n8n Credential of type <strong>SMTP</strong> in the editor and enter the same host, port, user and password there once.
+                        The password is written only to <code>/etc/n8n/n8n.env</code> (mode 640) and is never shown again.
+                    </p>
+                    <div class="row g-2">
+                        <div class="col-md-5">
+                            <label class="form-label small" for="n8n-smtp-host">SMTP host <span class="text-danger">*</span></label>
+                            <input type="text" id="n8n-smtp-host" class="form-control form-control-sm" placeholder="smtp.example.com" autocomplete="off">
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label small" for="n8n-smtp-port">Port</label>
+                            <input type="number" id="n8n-smtp-port" class="form-control form-control-sm" min="1" max="65535" placeholder="587">
+                        </div>
+                        <div class="col-md-4">
+                            <label class="form-label small" for="n8n-smtp-enc">Encryption</label>
+                            <select id="n8n-smtp-enc" class="form-select form-select-sm">
+                                <option value="starttls">STARTTLS (usually port 587)</option>
+                                <option value="ssl">SSL/TLS (usually port 465)</option>
+                                <option value="none">None (usually port 25)</option>
+                            </select>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label small" for="n8n-smtp-user">Username</label>
+                            <input type="text" id="n8n-smtp-user" class="form-control form-control-sm" autocomplete="off">
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label small" for="n8n-smtp-pass">Password</label>
+                            <input type="password" id="n8n-smtp-pass" class="form-control form-control-sm" autocomplete="new-password">
+                            <div class="form-text text-muted" id="n8n-smtp-pass-note" style="font-size:.72rem;">Leave blank to keep the saved password.</div>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label small" for="n8n-smtp-from">From email <span class="text-danger">*</span></label>
+                            <input type="email" id="n8n-smtp-from" class="form-control form-control-sm" placeholder="n8n@example.com">
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label small" for="n8n-smtp-fromname">From name <span class="text-muted">(optional)</span></label>
+                            <input type="text" id="n8n-smtp-fromname" class="form-control form-control-sm" placeholder="NOC Automations">
+                        </div>
+                    </div>
+                    <div class="d-flex flex-wrap align-items-center gap-2 mt-3">
+                        <button class="btn btn-sm btn-primary" id="n8n-smtp-save" onclick="N8NCFG.saveSmtp()">
+                            <i class="fa-solid fa-floppy-disk me-1"></i>Save and apply
+                        </button>
+                        <button class="btn btn-sm btn-outline-danger" id="n8n-smtp-clear" onclick="N8NCFG.clearSmtp()">
+                            <i class="fa-solid fa-trash me-1"></i>Clear SMTP
+                        </button>
+                        <span class="vr d-none d-md-inline"></span>
+                        <input type="email" id="n8n-test-to" class="form-control form-control-sm" style="max-width:240px" placeholder="test recipient email">
+                        <button class="btn btn-sm btn-outline-info" id="n8n-test-btn" onclick="N8NCFG.testEmail()">
+                            <i class="fa-solid fa-paper-plane me-1"></i>Send test email
+                        </button>
+                    </div>
+                    <div id="n8n-smtp-result" class="small mt-2"></div>
                 </div>
-                <p class="text-muted" style="font-size:.78rem;">
-                    n8n uses this to email people from the server itself (password reset, user invites, workflow failure alerts).
-                    It does not change workflow Email nodes: add an n8n Credential of type <strong>SMTP</strong> in the editor and enter the same host, port, user and password there once.
-                    The password is written only to <code>/etc/n8n/n8n.env</code> (mode 640) and is never shown again.
-                </p>
-                <div class="row g-2">
-                    <div class="col-md-5">
-                        <label class="form-label small" for="n8n-smtp-host">SMTP host <span class="text-danger">*</span></label>
-                        <input type="text" id="n8n-smtp-host" class="form-control form-control-sm" placeholder="smtp.example.com" autocomplete="off">
-                    </div>
-                    <div class="col-md-3">
-                        <label class="form-label small" for="n8n-smtp-port">Port</label>
-                        <input type="number" id="n8n-smtp-port" class="form-control form-control-sm" min="1" max="65535" placeholder="587">
-                    </div>
-                    <div class="col-md-4">
-                        <label class="form-label small" for="n8n-smtp-enc">Encryption</label>
-                        <select id="n8n-smtp-enc" class="form-select form-select-sm">
-                            <option value="starttls">STARTTLS (usually port 587)</option>
-                            <option value="ssl">SSL/TLS (usually port 465)</option>
-                            <option value="none">None (usually port 25)</option>
-                        </select>
-                    </div>
-                    <div class="col-md-6">
-                        <label class="form-label small" for="n8n-smtp-user">Username</label>
-                        <input type="text" id="n8n-smtp-user" class="form-control form-control-sm" autocomplete="off">
-                    </div>
-                    <div class="col-md-6">
-                        <label class="form-label small" for="n8n-smtp-pass">Password</label>
-                        <input type="password" id="n8n-smtp-pass" class="form-control form-control-sm" autocomplete="new-password">
-                        <div class="form-text text-muted" id="n8n-smtp-pass-note" style="font-size:.72rem;">Leave blank to keep the saved password.</div>
-                    </div>
-                    <div class="col-md-6">
-                        <label class="form-label small" for="n8n-smtp-from">From email <span class="text-danger">*</span></label>
-                        <input type="email" id="n8n-smtp-from" class="form-control form-control-sm" placeholder="n8n@example.com">
-                    </div>
-                    <div class="col-md-6">
-                        <label class="form-label small" for="n8n-smtp-fromname">From name <span class="text-muted">(optional)</span></label>
-                        <input type="text" id="n8n-smtp-fromname" class="form-control form-control-sm" placeholder="NOC Automations">
-                    </div>
-                </div>
-                <div class="d-flex flex-wrap align-items-center gap-2 mt-3">
-                    <button class="btn btn-sm btn-primary" id="n8n-smtp-save" onclick="N8NCFG.saveSmtp()">
-                        <i class="fa-solid fa-floppy-disk me-1"></i>Save and apply
-                    </button>
-                    <button class="btn btn-sm btn-outline-danger" id="n8n-smtp-clear" onclick="N8NCFG.clearSmtp()">
-                        <i class="fa-solid fa-trash me-1"></i>Clear SMTP
-                    </button>
-                    <span class="vr d-none d-md-inline"></span>
-                    <input type="email" id="n8n-test-to" class="form-control form-control-sm" style="max-width:240px" placeholder="test recipient email">
-                    <button class="btn btn-sm btn-outline-info" id="n8n-test-btn" onclick="N8NCFG.testEmail()">
-                        <i class="fa-solid fa-paper-plane me-1"></i>Send test email
-                    </button>
-                </div>
-                <div id="n8n-smtp-result" class="small mt-2"></div>
             </div>
         </div>
 
-        <div class="ncc-card mb-3">
-            <div class="ncc-card-body">
-                <h6 class="fw-semibold mb-2"><i class="fa-solid fa-sliders me-1"></i>Server settings</h6>
-                <p class="text-muted" style="font-size:.78rem;">Safe runtime settings stored in <code>/etc/n8n/n8n.env</code>. Security flags and the encryption key are fixed and cannot be edited here. Saving restarts n8n and checks health; bad values are rolled back automatically.</p>
-                <div class="row g-2">
-                    <div class="col-md-4">
-                        <label class="form-label small" for="n8n-set-tz">Time zone</label>
-                        <input type="text" id="n8n-set-tz" class="form-control form-control-sm" placeholder="UTC">
-                    </div>
-                    <div class="col-md-4">
-                        <label class="form-label small" for="n8n-set-log">Log level</label>
-                        <select id="n8n-set-log" class="form-select form-select-sm">
-                            <option value="info">info</option>
-                            <option value="warn">warn</option>
-                            <option value="error">error</option>
-                            <option value="debug">debug</option>
-                        </select>
-                    </div>
-                    <div class="col-md-4">
-                        <label class="form-label small" for="n8n-set-payload">Payload size max (MB)</label>
-                        <input type="number" id="n8n-set-payload" class="form-control form-control-sm" min="1" max="64">
-                    </div>
-                    <div class="col-md-3">
-                        <label class="form-label small" for="n8n-set-prune">Prune old executions</label>
-                        <select id="n8n-set-prune" class="form-select form-select-sm">
-                            <option value="true">On</option>
-                            <option value="false">Off</option>
-                        </select>
-                    </div>
-                    <div class="col-md-3">
-                        <label class="form-label small" for="n8n-set-age">Keep executions (hours)</label>
-                        <input type="number" id="n8n-set-age" class="form-control form-control-sm" min="1" max="8760">
-                    </div>
-                    <div class="col-md-3">
-                        <label class="form-label small" for="n8n-set-success">Save on success</label>
-                        <select id="n8n-set-success" class="form-select form-select-sm">
-                            <option value="none">none</option>
-                            <option value="all">all</option>
-                        </select>
-                    </div>
-                    <div class="col-md-3">
-                        <label class="form-label small" for="n8n-set-error">Save on error</label>
-                        <select id="n8n-set-error" class="form-select form-select-sm">
-                            <option value="all">all</option>
-                            <option value="none">none</option>
-                        </select>
-                    </div>
-                </div>
-                <div class="mt-3">
-                    <button class="btn btn-sm btn-primary" id="n8n-set-save" onclick="N8NCFG.saveSettings()">
-                        <i class="fa-solid fa-floppy-disk me-1"></i>Save settings
-                    </button>
-                </div>
-            </div>
+        <div class="n8n-subpanel d-none" data-n8n-panel="runtime">
+            <?php require __DIR__ . '/partials/n8n/runtime.php'; ?>
         </div>
+
+        <div class="n8n-subpanel d-none" data-n8n-panel="security">
+            <?php require __DIR__ . '/partials/n8n/security.php'; ?>
+        </div>
+
+        <div class="n8n-subpanel d-none" data-n8n-panel="nodes">
+            <?php require __DIR__ . '/partials/n8n/nodes.php'; ?>
+        </div>
+
+        <?php foreach (['packages', 'environment', 'maintenance', 'activity'] as $n8n_later_panel): ?>
+            <div class="n8n-subpanel d-none" data-n8n-panel="<?= htmlspecialchars($n8n_later_panel, ENT_QUOTES, 'UTF-8') ?>">
+                <?php
+                $n8n_partial = __DIR__ . '/partials/n8n/' . $n8n_later_panel . '.php';
+                if (is_file($n8n_partial)) {
+                    require $n8n_partial;
+                } else {
+                    echo '<div class="ncc-card"><div class="ncc-card-body text-muted small">This panel is not available yet.</div></div>';
+                }
+                ?>
+            </div>
+        <?php endforeach; ?>
     </div><!-- /#integ-tab-n8n -->
 
 </div><!-- /.content-wrapper -->
+
+<div class="modal fade" id="n8n-review-modal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="fa-solid fa-clipboard-check me-2"></i>Review n8n changes</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <p class="text-muted small">
+                    Saving writes <code>/etc/n8n/n8n.env</code>, restarts n8n and waits for its health check.
+                    If the new settings fail, the previous environment is restored automatically.
+                </p>
+                <div class="table-responsive">
+                    <table class="table table-sm align-middle mb-0">
+                        <thead><tr><th>Setting</th><th>Before</th><th>After</th></tr></thead>
+                        <tbody id="n8n-review-list"></tbody>
+                    </table>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-sm btn-primary" id="n8n-review-apply" onclick="N8NADMIN.apply()">
+                    <i class="fa-solid fa-floppy-disk me-1"></i>Apply and restart n8n
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
 
 <div class="modal fade" id="integ-serverModal" tabindex="-1">
     <div class="modal-dialog">
@@ -373,6 +402,8 @@ require_once __DIR__ . '/../includes/header.php';
     </div>
 </div>
 
+
+<script src="/js/n8n-admin.js"></script>
 
 <script>
 const INTEGTABS = {
@@ -718,182 +749,6 @@ const INTEG = {
 document.addEventListener('DOMContentLoaded', () => INTEG.loadServers());
 </script>
 
-<script>
-// ════════════════════════════════════════════════════════════════════════════
-// N8NCFG — n8n server settings (Integrations tab)
-// ════════════════════════════════════════════════════════════════════════════
-const N8NCFG = {
-    _loaded: false,
-    _status: null,
 
-    _esc(str) {
-        if (!str && str !== 0) return '';
-        return String(str)
-            .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    },
-
-    async load(showToast = false) {
-        const alert = document.getElementById('n8n-alert');
-        alert.classList.add('d-none');
-        try {
-            const d = await NCC.api('/api/n8n.php?action=status');
-            if (!d.ok) {
-                this._loaded = true;
-                alert.textContent = d.error || 'n8n server helper is not available.';
-                alert.classList.remove('d-none');
-                document.getElementById('n8n-svc-badge').className = 'badge bg-secondary';
-                document.getElementById('n8n-svc-badge').textContent = 'Unavailable';
-                return;
-            }
-            this._status = d;
-            this._loaded = true;
-            this._render(d);
-            if (showToast) NCC.toast('n8n status refreshed.', 'success');
-        } catch (e) {
-            this._loaded = true;
-            alert.textContent = e.message;
-            alert.classList.remove('d-none');
-        }
-    },
-
-    _render(d) {
-        const badge = document.getElementById('n8n-svc-badge');
-        badge.textContent = d.service_active ? 'Active' : 'Stopped';
-        badge.className = 'badge ' + (d.service_active ? 'bg-success' : 'bg-danger');
-        document.getElementById('n8n-version').textContent = d.version ? 'v' + d.version : '';
-        document.getElementById('n8n-editor-url').textContent = d.editor_url || '—';
-        document.getElementById('n8n-webhook-url').textContent = d.webhook_url || '—';
-        document.getElementById('n8n-oauth-url').textContent = d.oauth_redirect_url || '—';
-
-        const s = d.settings || {};
-        document.getElementById('n8n-set-tz').value = s.GENERIC_TIMEZONE || 'UTC';
-        document.getElementById('n8n-set-log').value = s.N8N_LOG_LEVEL || 'info';
-        document.getElementById('n8n-set-prune').value = s.EXECUTIONS_DATA_PRUNE || 'true';
-        document.getElementById('n8n-set-age').value = s.EXECUTIONS_DATA_MAX_AGE || '168';
-        document.getElementById('n8n-set-success').value = s.EXECUTIONS_DATA_SAVE_ON_SUCCESS || 'none';
-        document.getElementById('n8n-set-error').value = s.EXECUTIONS_DATA_SAVE_ON_ERROR || 'all';
-        document.getElementById('n8n-set-payload').value = s.N8N_PAYLOAD_SIZE_MAX || '16';
-
-        const m = d.smtp || {};
-        const smtpBadge = document.getElementById('n8n-smtp-badge');
-        smtpBadge.textContent = m.configured ? 'Configured' : 'Not configured';
-        smtpBadge.className = 'badge ' + (m.configured ? 'bg-success' : 'bg-secondary');
-        document.getElementById('n8n-smtp-host').value = m.host || '';
-        document.getElementById('n8n-smtp-port').value = m.port || '';
-        document.getElementById('n8n-smtp-enc').value = m.encryption || 'starttls';
-        document.getElementById('n8n-smtp-user').value = m.username || '';
-        document.getElementById('n8n-smtp-from').value = m.from_email || '';
-        document.getElementById('n8n-smtp-fromname').value = m.from_name || '';
-        document.getElementById('n8n-smtp-pass').value = '';
-        document.getElementById('n8n-smtp-pass').placeholder = m.password_set ? 'Password saved — leave blank to keep' : 'SMTP password';
-        document.getElementById('n8n-smtp-pass-note').textContent = m.password_set
-            ? 'A password is saved. Leave blank to keep it, or enter a new one to replace it.'
-            : 'Leave blank for no password.';
-    },
-
-    async saveSmtp() {
-        const btn = document.getElementById('n8n-smtp-save');
-        const result = document.getElementById('n8n-smtp-result');
-        const payload = {
-            host: document.getElementById('n8n-smtp-host').value.trim(),
-            port: document.getElementById('n8n-smtp-port').value,
-            encryption: document.getElementById('n8n-smtp-enc').value,
-            username: document.getElementById('n8n-smtp-user').value.trim(),
-            password: document.getElementById('n8n-smtp-pass').value,
-            from_email: document.getElementById('n8n-smtp-from').value.trim(),
-            from_name: document.getElementById('n8n-smtp-fromname').value.trim(),
-        };
-        if (!payload.host) { NCC.toast('SMTP host is required.', 'warn'); return; }
-        if (!payload.from_email) { NCC.toast('From email is required.', 'warn'); return; }
-        const old = btn.innerHTML;
-        btn.disabled = true;
-        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Applying…';
-        result.textContent = '';
-        try {
-            await NCC.api('/api/n8n.php?action=save_smtp', 'POST', { smtp: payload });
-            NCC.toast('SMTP saved. n8n restarted and is healthy.', 'success');
-            await this.load();
-        } catch (e) {
-            result.className = 'small mt-2 text-danger';
-            result.textContent = e.message;
-            NCC.toast(e.message, 'error');
-        } finally {
-            btn.disabled = false;
-            btn.innerHTML = old;
-        }
-    },
-
-    async clearSmtp() {
-        if (!confirm('Remove the n8n server SMTP settings? Workflow credentials in n8n are not changed.')) return;
-        try {
-            await NCC.api('/api/n8n.php?action=clear_smtp', 'POST', {});
-            NCC.toast('SMTP settings cleared.', 'success');
-            await this.load();
-        } catch (e) {
-            NCC.toast(e.message, 'error');
-        }
-    },
-
-    async testEmail() {
-        const to = document.getElementById('n8n-test-to').value.trim();
-        const result = document.getElementById('n8n-smtp-result');
-        if (!to) { NCC.toast('Enter a test recipient email.', 'warn'); return; }
-        const btn = document.getElementById('n8n-test-btn');
-        const old = btn.innerHTML;
-        btn.disabled = true;
-        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Sending…';
-        result.className = 'small mt-2 text-muted';
-        result.textContent = 'Connecting to SMTP server…';
-        try {
-            const d = await NCC.api('/api/n8n.php?action=test_email', 'POST', { to });
-            result.className = 'small mt-2 text-success';
-            result.innerHTML = '<i class="fa-solid fa-circle-check me-1"></i>' + this._esc(d.message || 'Test email sent.');
-            NCC.toast('Test email sent.', 'success');
-        } catch (e) {
-            result.className = 'small mt-2 text-danger';
-            result.innerHTML = '<i class="fa-solid fa-circle-xmark me-1"></i>' + this._esc(e.message);
-            NCC.toast('SMTP test failed.', 'error');
-        } finally {
-            btn.disabled = false;
-            btn.innerHTML = old;
-        }
-    },
-
-    async saveSettings() {
-        const btn = document.getElementById('n8n-set-save');
-        const payload = {
-            settings: {
-                GENERIC_TIMEZONE: document.getElementById('n8n-set-tz').value.trim(),
-                N8N_LOG_LEVEL: document.getElementById('n8n-set-log').value,
-                EXECUTIONS_DATA_PRUNE: document.getElementById('n8n-set-prune').value,
-                EXECUTIONS_DATA_MAX_AGE: document.getElementById('n8n-set-age').value,
-                EXECUTIONS_DATA_SAVE_ON_SUCCESS: document.getElementById('n8n-set-success').value,
-                EXECUTIONS_DATA_SAVE_ON_ERROR: document.getElementById('n8n-set-error').value,
-                N8N_PAYLOAD_SIZE_MAX: document.getElementById('n8n-set-payload').value,
-            },
-        };
-        const old = btn.innerHTML;
-        btn.disabled = true;
-        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Applying…';
-        try {
-            await NCC.api('/api/n8n.php?action=save_settings', 'POST', payload);
-            NCC.toast('n8n settings saved. n8n restarted and is healthy.', 'success');
-            await this.load();
-        } catch (e) {
-            NCC.toast(e.message, 'error');
-        } finally {
-            btn.disabled = false;
-            btn.innerHTML = old;
-        }
-    },
-
-    copyOauth() {
-        const url = document.getElementById('n8n-oauth-url').textContent.trim();
-        if (!url || url === '—') return;
-        NCC.copyToClipboard(url);
-    },
-};
-</script>
 
 <?php require_once __DIR__ . '/../includes/footer.php'; ?>

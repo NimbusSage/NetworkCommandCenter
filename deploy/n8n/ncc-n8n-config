@@ -575,12 +575,10 @@ def parse_sender(sender):
 
 def status_payload(values):
     settings = {}
-    for key in (
-        "GENERIC_TIMEZONE", "N8N_LOG_LEVEL", "EXECUTIONS_DATA_PRUNE",
-        "EXECUTIONS_DATA_MAX_AGE", "EXECUTIONS_DATA_SAVE_ON_SUCCESS",
-        "EXECUTIONS_DATA_SAVE_ON_ERROR", "N8N_PAYLOAD_SIZE_MAX",
-    ):
-        settings[key] = values.get(key, "")
+    for key, entry in load_catalog().items():
+        if entry.get("tier") == "locked":
+            continue
+        settings[key] = values.get(key, str(entry.get("default", "")))
     from_email, from_name = parse_sender(values.get("N8N_SMTP_SENDER", ""))
     ssl_on = values.get("N8N_SMTP_SSL", "false").lower() == "true"
     starttls_on = values.get("N8N_SMTP_STARTTLS", "false").lower() == "true"

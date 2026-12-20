@@ -9,6 +9,7 @@
  */
 
 require_once __DIR__ . '/../../includes/bootstrap.php';
+require_once __DIR__ . '/../../includes/n8n_catalog.php';
 require_once __DIR__ . '/../../includes/n8n_helpers.php';
 
 set_time_limit(90);
@@ -44,7 +45,8 @@ try {
         }
 
         case 'save_settings': {
-            $settings = n8n_parse_settings_input(is_array($body['settings'] ?? null) ? $body['settings'] : []);
+            $raw_settings = is_array($body['settings'] ?? null) ? $body['settings'] : [];
+            $settings = n8n_validate_settings($raw_settings, 'safe');
             if (!$settings) {
                 throw new InvalidArgumentException('No settings were provided.');
             }
