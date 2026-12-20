@@ -41,6 +41,8 @@ function fresh_db(): SQLite3 {
     require_once __DIR__ . '/../includes/db.php';
     $db = new SQLite3(':memory:');
     run_migrations($db);
+    // Shared with helpers whose interface takes no SQLite3 parameter.
+    $GLOBALS['__ncc_test_db'] = $db;
     return $db;
 }
 

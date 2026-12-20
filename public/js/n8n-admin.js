@@ -23,6 +23,7 @@ const N8NCFG = {
         });
         if (tab === 'packages') this.loadPackages();
         if (tab === 'maintenance') this.loadMaintenance();
+        if (tab === 'activity') this.loadHistory();
         if (tab !== 'maintenance') {
             this.toggleLogFollow(false);
             const follow = document.getElementById('n8n-log-follow');
@@ -856,6 +857,106 @@ const N8NCFG = {
                 this.loadLogs(true);
             }, 5000);
         }
+    },
+
+    _activityUnlocked() {
+        const card = document.getElementById('n8n-activity-card');
+        return !!card && card.dataset.n8nCanAdvanced === '1';
+    },
+
+    async loadHistory() {
+        if (!this._activityUnlocked()) return;
+        const list = document.getElementById('n8n-history-list');
+        if (!list) return;
+        list.innerHTML = '<span class="text-muted">Loading…</span>';
+        try {
+            const d = await NCC.api('/api/n8n.php?action=history&limit=100');
+            this._history = Array.isArray(d.history) ? d.history : [];
+            this._renderHistory(this._history);
+        } catch (e) {
+            list.innerHTML = '<div class="text-danger">' + this._esc(e.message) + '</div>';
+        }
+    },
+
+    _renderHistory(rows) {
+        const list = document.getElementById('n8n-history-list');
+        if (!list) return;
+        if (!rows.length) {
+            list.innerHTML = '<div class="text-muted">No changes recorded yet.</div>';
+            return;
+        }
+        const html = rows.map(row => {
+            let before = {};
+            let after = {};
+            try { before = JSON.parse(row.before_json || '{}') || {}; } catch (e) { before = {}; }
+            try { after = JSON.parse(row.after_json || '{}') || {}; } catch (e) { after = {}; }
+            const keys = Array.from(new Set([...Object.keys(before), ...Object.keys(after)]));
+            const diffs = keys.map(key => {
+                const oldV = before[key] === undefined ? '' : String(before[key]);
+                const newV = after[key] === undefined ? '' : String(after[key]);
+                const display = v => v === '' ? '<span class="text-muted">(empty)</span>' : this._esc(v);
+                return `<tr>
+                    <td class="small"><code>${this._esc(key)}</code></td>
+                    <td class="small text-break">${display(oldV)}</td>
+                    <td class="small text-break">${display(newV)}</td>
+                </tr>`;
+            }).join('');
+            const revertable = Object.keys(before).some(key => {
+                const v = String(before[key]);
+                return v !== '' && v !== '***' && !/(_PASS|_TOKEN|_KEY|_SECRET)$/.test(key);
+            });
+            const revertBtn = revertable
+                ? `<button type="button" class="btn btn-xs btn-outline-warning ms-2"
+                           title="Restore the previous values from this change"
+                           onclick="N8NCFG.revertHistory(${Number(row.id)})">
+                       <i class="fa-solid fa-rotate-left me-1"></i>Revert
+                   </button>`
+                : '';
+            const revertNote = Number(row.revert_of) > 0
+                ? '<span class="badge bg-info text-dark ms-1">revert of #' + Number(row.revert_of) + '</span>'
+                : '';
+            const resultBadge = row.result === 'ok'
+                ? '<span class="badge bg-success">ok</span>'
+                : '<span class="badge bg-danger">' + this._esc(row.result || 'failed') + '</span>';
+            const message = row.message
+                ? '<div class="text-muted" style="font-size:.7rem;">' + this._esc(row.message) + '</div>' : '';
+            const table = diffs
+                ? `<div class="table-responsive mt-2"><table class="table table-sm table-bordered align-middle mb-0">
+                       <thead><tr><th style="width:32%">Key</th><th>Before</th><th>After</th></tr></thead>
+                       <tbody>${diffs}</tbody></table></div>`
+                : '';
+            return `<div class="border rounded p-2 mb-2">
+                <div class="d-flex align-items-start justify-content-between gap-2 flex-wrap">
+                    <div>
+                        <span class="fw-semibold">#${Number(row.id)}</span>
+                        <code class="ms-1">${this._esc(row.action)}</code>
+                        ${resultBadge}${revertNote}
+                        <span class="text-muted ms-2">${this._esc(row.actor_name || 'unknown')} · ${this._esc(row.ts || '')}</span>
+                        ${message}
+                    </div>
+                    <div class="flex-shrink-0">${revertBtn}</div>
+                </div>
+                ${table}
+            </div>`;
+        }).join('');
+        list.innerHTML = html;
+    },
+
+    revertHistory(id) {
+        const row = (this._history || []).find(r => Number(r.id) === Number(id));
+        if (!row) return;
+        if (!confirm('Revert change #' + id + '?\n\nThis writes the previous catalog values to n8n.env and restarts n8n. Secret values are skipped.')) return;
+        this._advancedRequest('revert', { id: Number(id) }, {
+            onSuccess: async (res) => {
+                const failed = res.changed && res.changed.some(c => c.secret);
+                NCC.toast(failed
+                    ? 'Settings reverted. Secret values were skipped and must be re-entered.'
+                    : 'Settings reverted. n8n restarted and is healthy.', 'success');
+                await N8NCFG.load();
+                await this.loadHistory();
+            },
+            onError: (status, body) => NCC.toast(body.error || 'Could not revert this change.', 'error'),
+        });
     },
 
     _js(v) {

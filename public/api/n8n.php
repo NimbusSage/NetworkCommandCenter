@@ -12,6 +12,7 @@ require_once __DIR__ . '/../../includes/bootstrap.php';
 require_once __DIR__ . '/../../includes/n8n_catalog.php';
 require_once __DIR__ . '/../../includes/n8n_helpers.php';
 require_once __DIR__ . '/../../includes/n8n_packages.php';
+require_once __DIR__ . '/../../includes/n8n_history.php';
 
 set_time_limit(360);
 header('Content-Type: application/json');
@@ -28,7 +29,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $action = $_GET['action'] ?? '';
-$write_actions = ['save_settings', 'save_advanced', 'save_smtp', 'clear_smtp', 'test_email', 'verify_2fa', 'packages_inspect', 'packages_approve', 'packages_remove', 'packages_import', 'backup_create', 'backup_restore', 'backup_export', 'update', 'rollback', 'timer'];
+$write_actions = ['save_settings', 'save_advanced', 'save_smtp', 'clear_smtp', 'test_email', 'verify_2fa', 'packages_inspect', 'packages_approve', 'packages_remove', 'packages_import', 'backup_create', 'backup_restore', 'backup_export', 'update', 'rollback', 'timer', 'revert'];
 if (in_array($action, $write_actions, true)) {
     api_require_method('POST');
 }
@@ -57,6 +58,7 @@ try {
                 echo json_encode(['error' => $res['error'] ?? 'Could not save n8n settings.']);
                 break;
             }
+            n8n_history_record_apply('save_settings', $res);
             ncc_audit('integrations.n8n_settings_updated', 'n8n', ['keys' => array_keys($settings)]);
             echo json_encode($res);
             break;
@@ -115,6 +117,7 @@ try {
                 echo json_encode(['error' => $res['error'] ?? 'Could not save n8n settings.']);
                 break;
             }
+            n8n_history_record_apply('save_advanced', $res);
             ncc_audit('integrations.n8n_advanced_updated', 'n8n', [
                 'keys' => array_keys($settings),
                 'custom_keys' => array_keys($custom),
@@ -295,6 +298,7 @@ try {
             if (!empty($res['packages_status'])) {
                 n8n_packages_record_status($res['packages_status']);
             }
+            n8n_history_record_apply('packages_approve', $res, $name . '@' . $version);
             ncc_audit('integrations.n8n_package_approved', 'n8n', [
                 'name' => $name, 'version' => $version,
                 'verified' => !$manual,
@@ -332,6 +336,7 @@ try {
             if (!empty($res['packages_status'])) {
                 n8n_packages_record_status($res['packages_status']);
             }
+            n8n_history_record_apply('packages_remove', $res, $row['name'] . '@' . $row['version']);
             ncc_audit('integrations.n8n_package_removed', 'n8n', [
                 'name' => $row['name'], 'version' => $row['version'],
             ]);
@@ -385,6 +390,11 @@ try {
             if (!empty($res['packages_status'])) {
                 n8n_packages_record_status($res['packages_status']);
             }
+            n8n_history_record_apply(
+                'packages_import',
+                $res,
+                implode(', ', array_map(static fn(array $i): string => $i['name'] . '@' . $i['version'], $imported))
+            );
             ncc_audit('integrations.n8n_packages_imported', 'n8n', [
                 'packages' => array_map(static fn(array $i): string => $i['name'] . '@' . $i['version'], $imported),
             ]);
@@ -547,6 +557,42 @@ try {
             break;
         }
 
+        case 'history': {
+            require_permission_api('integrations.n8n.advanced');
+            $limit = isset($_GET['limit']) ? (int)$_GET['limit'] : 50;
+            echo json_encode(['ok' => true, 'history' => n8n_history_list($limit)]);
+            break;
+        }
+
+        case 'revert': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $id = (int)($body['id'] ?? 0);
+            $row = n8n_history_get($id);
+            if ($row === null) {
+                throw new InvalidArgumentException('History entry not found.');
+            }
+            $state = n8n_helper_call(['action' => 'status']);
+            if (empty($state['ok'])) {
+                throw new RuntimeException('Could not read the current n8n settings.');
+            }
+            $current = is_array($state['settings'] ?? null) ? $state['settings'] : [];
+            $settings = n8n_history_revert_payload($row, $current);
+            if (!$settings) {
+                throw new InvalidArgumentException('This history entry has no reversible catalog settings.');
+            }
+            $res = n8n_helper_call(['action' => 'apply', 'settings' => $settings]);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not revert the n8n settings.']);
+                break;
+            }
+            n8n_history_record_apply('revert', $res, 'Reverted history #' . $id, $id);
+            ncc_audit('integrations.n8n_settings_reverted', 'n8n', ['revert_of' => $id, 'keys' => array_keys($settings)]);
+            echo json_encode($res);
+            break;
+        }
+
         case 'save_smtp': {
             $smtp = n8n_parse_smtp_input(is_array($body['smtp'] ?? null) ? $body['smtp'] : []);
             $res = n8n_helper_call(['action' => 'apply', 'smtp' => $smtp]);
@@ -555,6 +601,7 @@ try {
                 echo json_encode(['error' => $res['error'] ?? 'Could not save n8n SMTP settings.']);
                 break;
             }
+            n8n_history_record_apply('save_smtp', $res);
             ncc_audit('integrations.n8n_smtp_updated', 'n8n', [
                 'host' => $smtp['host'],
                 'port' => $smtp['port'],
@@ -574,6 +621,7 @@ try {
                 echo json_encode(['error' => $res['error'] ?? 'Could not clear n8n SMTP settings.']);
                 break;
             }
+            n8n_history_record_apply('clear_smtp', $res);
             ncc_audit('integrations.n8n_smtp_cleared', 'n8n');
             echo json_encode($res);
             break;
