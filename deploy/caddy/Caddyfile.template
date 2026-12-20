@@ -10,8 +10,7 @@ __NCC_TLS__
     encode zstd gzip
 
     header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains"
-        X-Content-Type-Options "nosniff"
+__NCC_HSTS__        X-Content-Type-Options "nosniff"
         X-Frame-Options "SAMEORIGIN"
         Referrer-Policy "strict-origin-when-cross-origin"
         Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
@@ -70,6 +69,8 @@ __NCC_TLS__
         }
     }
 }
+
+__NCC_REDIRECT_SITE__
 
 __N8N_EDITOR_SITE__
 

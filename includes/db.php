@@ -323,6 +323,36 @@ function get_migrations(): array {
                   created_at DATETIME DEFAULT CURRENT_TIMESTAMP
               );
               CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);",
+
+        // v16 — n8n community packages and configuration change history.
+        16 => "CREATE TABLE IF NOT EXISTS n8n_packages (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  name TEXT NOT NULL,
+                  version TEXT NOT NULL,
+                  integrity TEXT NOT NULL DEFAULT '',
+                  allow_unverified INTEGER NOT NULL DEFAULT 0,
+                  note TEXT NOT NULL DEFAULT '',
+                  approved_by TEXT NOT NULL DEFAULT '',
+                  approved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  status TEXT NOT NULL DEFAULT 'approved',
+                  last_checked_at TEXT,
+                  last_error TEXT NOT NULL DEFAULT '',
+                  UNIQUE(name)
+              );
+              CREATE TABLE IF NOT EXISTS n8n_config_history (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  ts TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  actor_id INTEGER NOT NULL DEFAULT 0,
+                  actor_name TEXT NOT NULL DEFAULT '',
+                  action TEXT NOT NULL,
+                  changed_keys TEXT NOT NULL DEFAULT '[]',
+                  before_json TEXT NOT NULL DEFAULT '{}',
+                  after_json TEXT NOT NULL DEFAULT '{}',
+                  result TEXT NOT NULL DEFAULT '',
+                  message TEXT NOT NULL DEFAULT '',
+                  revert_of INTEGER NOT NULL DEFAULT 0
+              );
+              CREATE INDEX IF NOT EXISTS idx_n8n_history_ts ON n8n_config_history(ts);",
     ];
 }
 

@@ -123,6 +123,8 @@ NCC_WEB_USER="${NCC_WEB_USER:-www-data}"
 [[ "$NCC_WEB_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || fatal "NCC_WEB_USER looks invalid."
 if [[ -f "$SCRIPT_DIR/ncc-n8n-config" ]]; then
     install -m 0755 -o root -g root "$SCRIPT_DIR/ncc-n8n-config" /usr/local/bin/ncc-n8n-config
+    install -d -m 0755 -o root -g root /usr/local/lib/ncc
+    install -m 0644 -o root -g root "${SCRIPT_DIR}/n8n-settings.json" /usr/local/lib/ncc/n8n-settings.json
     if ! command -v sudo &>/dev/null; then
         info "Installing sudo for the n8n config helper..."
         if command -v apt-get &>/dev/null; then
@@ -136,7 +138,7 @@ if [[ -f "$SCRIPT_DIR/ncc-n8n-config" ]]; then
     fi
     if command -v sudo &>/dev/null; then
         _sudo_tmp="$(mktemp)"
-        printf '# NetworkCommandCenter: allow the web user to apply allowlisted n8n server settings.\n%s ALL=(root) NOPASSWD: /usr/local/bin/ncc-n8n-config\n' "$NCC_WEB_USER" > "$_sudo_tmp"
+        printf '# NetworkCommandCenter: allow the web user to apply allowlisted n8n server settings.\n%s ALL=(root) NOPASSWD: /usr/local/bin/ncc-n8n-config ""\n' "$NCC_WEB_USER" > "$_sudo_tmp"
         if command -v visudo &>/dev/null && ! visudo -cf "$_sudo_tmp" >/dev/null 2>&1; then
             rm -f "$_sudo_tmp"
             warn "Could not validate the sudoers rule for ncc-n8n-config; the Integrations n8n tab cannot apply settings."

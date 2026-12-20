@@ -25,6 +25,7 @@ require_once __DIR__ . '/crypto.php';
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/ncc_logger.php';
 require_once __DIR__ . '/totp.php';
+require_once __DIR__ . '/qr.php';
 require_once __DIR__ . '/permissions.php';
 require_once __DIR__ . '/settings.php';
 

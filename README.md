@@ -214,7 +214,7 @@ NCC uses automatic versioned migrations. When new features add tables or columns
 1. Open the site in your browser
 2. On first visit you'll see the **account setup** screen
 3. Create the admin username and a password (minimum 10 characters)
-4. Enrol two-factor authentication: scan the QR code (or enter the setup key) in your authenticator app, then enter the 6-digit code
+4. Enrol two-factor authentication: scan the QR code (or enter the setup key) in your authenticator app, then enter the 6-digit code. The QR is generated locally by the server, so it also works on offline deployments
 5. Save the recovery codes shown on the Security page — they are the only way back in if you lose the authenticator
 6. Existing accounts without TOTP are sent through enrolment at their next sign-in (`require_2fa` defaults to `true`)
 
@@ -224,12 +224,12 @@ Sign in is two-step: password, then TOTP code or one recovery code. Admin → Us
 
 ## Caddy Configuration
 
-New installs use **Caddy**. The installer renders `/etc/caddy/Caddyfile` from `deploy/caddy/Caddyfile.template` using `deploy/caddy/render.php`, validates it with `caddy validate`, then starts Caddy. Named public hostnames get automatic Let's Encrypt HTTPS. A private IPv4 address gets HTTPS from Caddy's internal CA by default, or you can supply your own certificate and key with `NCC_TLS_CERT` and `NCC_TLS_KEY`.
+New installs use **Caddy**. The installer renders `/etc/caddy/Caddyfile` from `deploy/caddy/Caddyfile.template` using `deploy/caddy/render.php`, validates it with `caddy validate`, then starts Caddy. Named public hostnames get automatic Let's Encrypt HTTPS. A private IPv4 address gets HTTPS from Caddy's internal CA by default, or you can supply your own certificate and key with `NCC_TLS_CERT` and `NCC_TLS_KEY`. When both a hostname and an IPv4 alias are configured, the hostname is the canonical origin and the IP only redirects to it over plain HTTP, because no public CA can issue a certificate for a private IP.
 
 The generated Caddyfile provides:
 
 - automatic HTTPS and HTTP→HTTPS redirects for named domains
-- security headers (HSTS, CSP, nosniff, frame options, referrer policy, Permissions-Policy)
+- security headers (HSTS only when TLS is publicly trusted, CSP, nosniff, frame options, referrer policy, Permissions-Policy)
 - gzip/zstd compression
 - unbuffered SSE streaming for `/api/bgp_identify.php` and `/api/push_scan.php`
 - `/scripts/*` rewritten to `/script_fetch.php` (PHP enforces the IP allowlist, enabled flag and fetch log; no files are served directly)
@@ -251,6 +251,96 @@ sudo systemctl reload caddy
 
 If no domain is set, the config listens on `http://:80` for IP access (plain HTTP, no certificate).
 
+### Certificates for a Private Host (DNS-01)
+
+When the NCC hostname resolves to a private IP (for example `ncc.example.com -> 10.66.71.53`), Let's Encrypt cannot reach the server for the HTTP challenge. DNS-01 solves this: the ACME client writes a TXT record through RFC 2136 dynamic updates, authenticated with TSIG, and Let's Encrypt reads it from your authoritative nameservers. The steps below use Technitium DNS Server; any DNS server with RFC 2136 and TSIG support works the same way.
+
+The zone must be publicly served, since ACME queries it over the internet, even if the NCC host itself is only reachable over the VPN.
+
+**1. Technitium: TSIG key and zone policy**
+
+1. Settings → TSIG → Add. Name the key `ncc-acme`, choose `HMAC-SHA256`, save, and copy the generated shared secret (shown once).
+2. Zones → your zone (for example `inferhaven.com`) → Options → Dynamic Updates (RFC 2136): set **Allow**.
+3. In the same dialog add a Security Policy entry: TSIG key `ncc-acme`, domain `_acme-challenge.ncc.example.com`, allowed record types `TXT`. With that policy the key can change nothing else in the zone.
+
+**2. Verify the update path**
+
+Create `/root/ncc-acme.key` (mode `0600`):
+
+```
+key "ncc-acme" {
+    algorithm hmac-sha256;
+    secret "BASE64_SECRET_FROM_TECHNITIUM";
+};
+```
+
+Then, from the NCC host:
+
+```bash
+nsupdate -k /root/ncc-acme.key <<'EOF'
+server <TECHNITIUM_IP>
+zone inferhaven.com
+update add _acme-challenge.ncc.example.com. 60 TXT "test-challenge"
+send
+EOF
+dig +short TXT _acme-challenge.ncc.example.com @ns1.inferhaven.com
+```
+
+Delete the test record afterwards with the same block using `update delete`. If the TXT record is missing on some authoritative nameserver, wait for the zone transfer or raise the propagation delay below.
+
+**3. Issue and renew with certbot**
+
+```bash
+sudo apt install certbot python3-certbot-dns-rfc2136   # package names vary by distro
+sudo install -m 0755 deploy/certs/ncc-cert-deploy.sh /usr/local/sbin/ncc-cert-deploy.sh
+```
+
+Create `/etc/letsencrypt/ncc-rfc2136.ini`, mode `0600`, owned by root:
+
+```
+dns_rfc2136_server = <TECHNITIUM_IP>
+dns_rfc2136_port = 53
+dns_rfc2136_name = ncc-acme.
+dns_rfc2136_secret = BASE64_SECRET_FROM_TECHNITIUM
+dns_rfc2136_algorithm = HMAC-SHA256
+```
+
+```bash
+sudo certbot certonly \
+  --dns-rfc2136 \
+  --dns-rfc2136-credentials /etc/letsencrypt/ncc-rfc2136.ini \
+  --dns-rfc2136-propagation-seconds 60 \
+  -d ncc.example.com \
+  --deploy-hook /usr/local/sbin/ncc-cert-deploy.sh
+```
+
+The deploy hook copies the certificate to `/etc/caddy/ncc-certs/` (root:caddy, key `0640`) and reloads Caddy. Renewal is handled by the packaged `certbot.timer`.
+
+**4. Point Caddy at the certificate**
+
+```bash
+sudo NCC_DOMAIN=ncc.example.com NCC_ALIAS_HOSTS=10.66.71.53 \
+     NCC_TLS_CERT=/etc/caddy/ncc-certs/fullchain.pem \
+     NCC_TLS_KEY=/etc/caddy/ncc-certs/privkey.pem \
+     INSTALL_DIR=/var/www/ncc FPM_SOCK=unix:/run/php/php8.2-fpm.sock \
+     php deploy/caddy/render.php
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl reload caddy
+```
+
+`http://10.66.71.53` now redirects to the hostname, which serves a publicly trusted certificate.
+
+**5. Verify**
+
+```bash
+openssl s_client -connect ncc.example.com:443 -servername ncc.example.com </dev/null 2>/dev/null \
+  | openssl x509 -noout -issuer -dates
+curl -sI http://10.66.71.53 | head -3
+sudo certbot renew --dry-run
+```
+
+If Firefox already cached HSTS for the hostname it keeps forcing HTTPS, which is intended, but you may need "Forget About This Site" once while the old internal certificate is still being served.
+
 ### Migrating an Existing Nginx Install to Caddy
 
 Existing Nginx installs continue to work after `update.sh`. To migrate:
@@ -271,12 +361,12 @@ Existing Nginx installs continue to work after `update.sh`. To migrate:
 
 NCC applies these controls by default:
 
-- **Authentication** — bcrypt password hashes, password policy (min 10 by default), two-step login with TOTP (RFC 6238, SHA-1, 30s, ±1 step), per-step replay protection, hashed single-use recovery codes
+- **Authentication** — bcrypt password hashes, password policy (min 10 by default), two-step login with TOTP (RFC 6238, SHA-1, 30s, ±1 step), per-step replay protection, hashed single-use recovery codes; authenticator replacement from My Account requires the current password plus a current code or recovery code, rotates recovery codes and revokes other sessions
 - **Sessions** — server-side `user_sessions` table with revocation, idle timeout (`session_idle_timeout`, default 2h), absolute lifetime, `HttpOnly`/`SameSite=Lax`/`Secure` cookies when HTTPS, session ID regeneration on login, logout requires POST + CSRF
 - **Brute-force protection** — failed logins are stored in `login_attempts` and throttled per username (`login_max_attempts`) and per IP (`login_max_attempts_ip`) for `login_lock_seconds`; failures do not reveal whether a user exists
 - **2FA reset** — admin action on the Users tab; recovery-code and TOTP secrets are encrypted at rest with the app encryption key
 - **Authorization** — every page and API checks a permission (`require_permission`, `require_permission_api`); Admin has implicit all permissions; Tech/Viewer use the editable `role_permissions` matrix; self-lockout of the last admin is blocked
-- **CSRF and headers** — CSRF tokens on state-changing requests, `Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store` on dynamic pages
+- **CSRF and headers** — CSRF tokens on state-changing requests, `Content-Security-Policy` (the TOTP setup page additionally restricts scripts to same-origin, so no third-party code runs alongside the secret), `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store` on dynamic pages
 - **Reverse proxy trust** — `trusted_proxies` (loopback by default) controls when `X-Forwarded-For`/`X-Forwarded-Proto` are trusted; direct client headers are ignored otherwise
 - **Script host** — exact `.rsc` filenames only, disabled-by-default allowlist (empty = deny all), enable/disable per script, path-safe repo reads, constant-time-free no-shell git operations, audit and fetch logs
 - **Collaborative editor** — HMAC-signed short-lived tokens bound to user/script/permission, origin check, loopback-only process running as the web user with systemd hardening; only PHP writes commits to git
@@ -321,7 +411,11 @@ Start the collab service with `sudo systemctl status ncc-collab`; logs: `journal
 n8n runs natively under systemd (`ncc-n8n`) on `127.0.0.1:5678`. Its **editor** is published by Caddy only on the private NCC host at a separate port (default `9443`, `https://<NCC_DOMAIN>:9443/`), reachable only from private IP ranges. Its **public hostname** (`N8N_DOMAIN`) publishes only machine endpoints: `/webhook/*`, `/webhook-waiting/*`, `/form/*`, `/form-waiting/*`, the OAuth callback and `/assets/*`. The editor, login, setup and management APIs are not reachable from the public internet. The installer creates `/etc/n8n/n8n.env` (mode 640, generated `N8N_ENCRYPTION_KEY`), `/var/lib/n8n` and `/var/lib/n8n/.n8n` (SQLite database).
 
 - **Automations tab** — NCC embeds the private n8n editor in an iframe on this page. Admin/`automations.manage` can set the private editor URL (`https://<ncc-host>:9443`) and toggle embedding in Automations → Settings. The installer seeds that URL. The tab also shows a local health badge from `http://127.0.0.1:5678/healthz`. The public n8n hostname is never linked from the NCC UI.
-- **Integrations → n8n tab** — Admin (or any role with `settings.manage`) can read n8n service status and endpoints, configure the n8n server's own SMTP email, change a small allowlist of safe runtime settings (time zone, log level, execution pruning, payload size), and send a test email. Writes go through a root-owned helper (`/usr/local/bin/ncc-n8n-config`) through one narrow sudo rule; the helper validates every value, edits `/etc/n8n/n8n.env` atomically, restarts n8n, health-checks it and rolls back on failure. The SMTP password is written only to `n8n.env` (mode 640) and is never returned to the browser. Security flags and the encryption key are fixed.
+- **Integrations → n8n tab** — Admin, or any role with `settings.manage`, can read service status and endpoints, configure the n8n server's own SMTP email, send a test email, and edit a catalog of n8n runtime settings grouped into Runtime, Executions & data, Security, Nodes, Community packages and Observability. Locked values such as `N8N_ENCRYPTION_KEY`, `N8N_HOST` and the editor and webhook URLs stay fixed. The catalog is installed at `/usr/local/lib/ncc/n8n-settings.json`. Writes go through one root-owned helper (`/usr/local/bin/ncc-n8n-config`) with a narrow sudo rule that allows no arguments; the helper validates every value, edits `/etc/n8n/n8n.env` atomically, restarts n8n, checks the effective environment and rolls back on failure. The SMTP password is written only to `n8n.env` (mode 640) and is never returned to the browser.
+- **Advanced settings and 2FA** — Changing advanced or dangerous settings, adding custom environment keys, managing packages, backups and updates, and viewing history require the `integrations.n8n.advanced` permission. Dangerous actions and advanced writes also require a fresh 6-digit TOTP code, which opens a 5-minute step-up window stored in the session. Custom keys must start with `N8N_`, `GENERIC_` or `EXECUTIONS_` (or be `TZ` or an approved proxy key); locked catalog keys, `NODE_OPTIONS` and other runtime-control names are rejected. Values marked secret are write-only, and `N8N_BLOCK_ENV_ACCESS_IN_NODE` keeps server environment variables unreadable from workflow nodes.
+- **Community packages** — Packages are approved one at a time at an exact name and version. NCC inspects metadata from the npm registry, checks the package tarball and pins its sha512 checksum in an approved list, which n8n enforces from `N8N_COMMUNITY_PACKAGES` with the managed-by-env flag enabled. The review card shows version, author, maintainers, license, publish date, unpacked size, file count, deprecation and install scripts. If the registry is unreachable, a package can be approved only with a manually entered sha512 checksum and is marked not verified. n8n installs and loads approved packages as the `n8n` user; NCC never runs npm as root. Approved packages run arbitrary code inside the n8n process and can read every n8n credential and the encryption key, so pinning reduces risk but does not contain a malicious package. Before the managed list is first enabled, NCC refuses if unapproved packages are already installed and offers to import and pin them.
+- **Backups and maintenance** — The Maintenance panel can create root-only backups of `/var/lib/n8n/.n8n` together with `/etc/n8n/n8n.env` under `/var/backups/ncc-n8n/manual`; n8n is stopped during backup and restore, and the newest 10 manual backups are kept. A restore replaces both the data folder and `n8n.env`, including the encryption key, and puts the previous data back if n8n fails its health check. The panel can also start an update to an exact version through the existing update script, roll back to the recorded previous version, toggle the weekly `ncc-n8n-update.timer`, and tail up to 500 sanitized lines of the `ncc-n8n` journal. Logs can contain workflow data.
+- **Change history** — Successful configuration changes are recorded with before/after values, up to 200 entries. Secret values are stored as `***` and cannot be recovered or reverted from history; secret changes must be re-entered manually. Catalog settings can be reverted from the Activity panel.
 - **Server email vs workflow email** — the Integrations SMTP settings make the n8n server itself send email (password reset, invites, workflow failure alerts). Workflow **Email** nodes use an n8n **Credential** of type SMTP stored in n8n's own database; add one in the editor and enter the same host, port, user and password once. n8n does not share server env SMTP with workflow credentials. Because both are outbound SMTP, embedding the editor does not change how email is sent.
 - **Google OAuth and private DNS** — n8n builds OAuth redirect URLs from `N8N_EDITOR_BASE_URL`, for example `https://<ncc-host>:9443/rest/oauth2-credential/callback`. Google rejects IP literals in redirect URIs. To use Google nodes, create a private DNS record (for example `ncc.example.internal` → the NCC host IP), set it as the NCC host **and** the private editor host (`https://ncc.example.internal` and `https://ncc.example.internal:9443`), then add `https://ncc.example.internal:9443/rest/oauth2-credential/callback` to the Google Cloud OAuth client (type **Web application**). Use the same host name for NCC and the editor so the n8n session cookie stays first-party inside the Automations iframe. To keep private-IP login working, add the IP to `NCC_ALIAS_HOSTS`; Caddy then serves NCC and the editor on both hosts. In Google Cloud, set the OAuth consent screen to **Internal** for your Workspace so only your organization's accounts can authorize. n8n local accounts remain separate; invite users by email only.
 - **First visit** — open the NCC Automations tab from the private network, create the n8n owner account with a strong unique password, and enable 2FA there if your n8n version supports it. n8n accounts are separate from NCC accounts.

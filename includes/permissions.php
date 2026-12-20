@@ -41,6 +41,7 @@ function ncc_permissions(): array
         'logs.view'          => ['View logs', 'Read application and system logs'],
         'users.manage'       => ['Manage users', 'Create users, reset 2FA, edit roles and permissions'],
         'settings.manage'    => ['Manage integrations', 'Change UISP and other integration settings'],
+        'integrations.n8n.advanced' => ['Advanced n8n configuration', 'Change advanced or dangerous n8n settings, custom environment keys, packages and backups'],
     ];
 }
 

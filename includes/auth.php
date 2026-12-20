@@ -186,7 +186,8 @@ function auth_clear_session(): void
 {
     unset(
         $_SESSION['user_id'], $_SESSION['username'], $_SESSION['role'],
-        $_SESSION['mfa_ok'], $_SESSION['session_token']
+        $_SESSION['mfa_ok'], $_SESSION['session_token'], $_SESSION['totp_reenroll'],
+        $_SESSION['n8n_sudo_until']
     );
 }
 
@@ -596,6 +597,55 @@ function auth_complete_totp_enrollment(string $code): array
     ncc_log('INFO', 'auth', 'TOTP enrolled', ['user' => $user['username'], 'ip' => auth_client_ip()]);
     complete_login($user);
     return ['ok' => true, 'error' => ''];
+}
+
+// ── Authenticator re-enrolment (signed-in users) ────────────────────────────
+
+/** Lifetime in seconds of a pending authenticator re-enrolment. */
+function auth_totp_reenroll_ttl(): int
+{
+    return 600;
+}
+
+/** Start a pending authenticator re-enrolment for a signed-in user. */
+function auth_totp_reenroll_start(int $userId, string $secret, ?int $now = null): void
+{
+    $_SESSION['totp_reenroll'] = [
+        'user_id' => $userId,
+        'secret'  => $secret,
+        'started' => $now ?? time(),
+    ];
+}
+
+/**
+ * Return the pending re-enrolment secret for $userId, or null.
+ * Expired/malformed entries are discarded; another user's entry is left alone.
+ */
+function auth_totp_reenroll_pending(int $userId, ?int $now = null): ?string
+{
+    $pending = $_SESSION['totp_reenroll'] ?? null;
+    if (!is_array($pending)) {
+        return null;
+    }
+    $secret = (string)($pending['secret'] ?? '');
+    $owner = (int)($pending['user_id'] ?? 0);
+    $started = (int)($pending['started'] ?? 0);
+    if ($secret === '' || $started <= 0) {
+        unset($_SESSION['totp_reenroll']);
+        return null;
+    }
+    $now = $now ?? time();
+    if (($now - $started) > auth_totp_reenroll_ttl()) {
+        unset($_SESSION['totp_reenroll']);
+        return null;
+    }
+    return $owner === $userId ? $secret : null;
+}
+
+/** Discard any pending re-enrolment. */
+function auth_totp_reenroll_clear(): void
+{
+    unset($_SESSION['totp_reenroll']);
 }
 
 /** Revoke a user's sessions (optionally except the current session). */

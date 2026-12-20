@@ -19,6 +19,7 @@ $_json_body = json_decode($_raw_input, true) ?? [];
 $action = $_GET['action'] ?? ($_json_body['action'] ?? '');
 $write_actions = [
     'update_profile', 'regenerate_recovery', 'revoke_other_sessions',
+    'begin_totp_reenroll', 'confirm_totp_reenroll', 'cancel_totp_reenroll',
     'admin_create_user', 'admin_update_user', 'admin_delete_user',
     'admin_revoke_sessions', 'update_role_permissions',
 ];
@@ -147,6 +148,129 @@ try {
             $upd->execute();
             ncc_audit('user.recovery_regenerated', $row['username']);
             echo json_encode(['ok' => true, 'codes' => $recovery['plain']]);
+            break;
+        }
+
+        case 'begin_totp_reenroll': {
+            $current_pw = (string)($_json_body['current_password'] ?? '');
+            $current_code = trim((string)($_json_body['current_code'] ?? ''));
+            if ($current_pw === '') user_api_fail(400, 'Current password is required.');
+            if ($current_code === '') user_api_fail(400, 'Enter a code from your current authenticator app.');
+
+            $uid = get_current_user_id();
+            $stmt = $db->prepare(
+                'SELECT id, username, password_hash, totp_enabled, totp_secret_encrypted,
+                        totp_recovery_hashes, totp_last_step
+                 FROM users WHERE id = :id LIMIT 1'
+            );
+            $stmt->bindValue(':id', $uid, SQLITE3_INTEGER);
+            $row = $stmt->execute()->fetchArray(SQLITE3_ASSOC);
+            if (!$row) user_api_fail(404, 'User not found.');
+            if ((int)$row['totp_enabled'] !== 1) user_api_fail(400, 'Two-factor authentication is not enabled.');
+            if (login_throttle_remaining($row['username'], auth_client_ip()) > 0) {
+                user_api_fail(429, 'Too many attempts. Wait a few minutes and try again.');
+            }
+            if (!password_verify($current_pw, (string)$row['password_hash'])) {
+                record_login_attempt($row['username'], auth_client_ip(), false);
+                user_api_fail(403, 'Current password is incorrect.');
+            }
+
+            $current_secret = $row['totp_secret_encrypted'] !== ''
+                ? decrypt_value((string)$row['totp_secret_encrypted']) : '';
+            $verified = $current_secret !== ''
+                ? totp_verify($current_secret, $current_code, (int)$row['totp_last_step'])
+                : ['ok' => false, 'step' => 0];
+            $recovery_used = false;
+
+            if ($verified['ok']) {
+                $upd = $db->prepare('UPDATE users SET totp_last_step = :s WHERE id = :id');
+                $upd->bindValue(':s', (int)$verified['step'], SQLITE3_INTEGER);
+                $upd->bindValue(':id', $uid, SQLITE3_INTEGER);
+                $upd->execute();
+            } else {
+                // A recovery code is an accepted second factor too; it is consumed.
+                $hashes = json_decode((string)$row['totp_recovery_hashes'], true);
+                if (!is_array($hashes)) $hashes = [];
+                [$ok, $remaining] = totp_consume_recovery($current_code, $hashes);
+                if ($ok) {
+                    $recovery_used = true;
+                    $upd = $db->prepare('UPDATE users SET totp_recovery_hashes = :h WHERE id = :id');
+                    $upd->bindValue(':h', json_encode($remaining), SQLITE3_TEXT);
+                    $upd->bindValue(':id', $uid, SQLITE3_INTEGER);
+                    $upd->execute();
+                    ncc_log('WARN', 'auth', 'Recovery code used', ['user' => $row['username'], 'ip' => auth_client_ip(), 'context' => 'totp_reenroll']);
+                }
+            }
+
+            if (!$verified['ok'] && !$recovery_used) {
+                record_login_attempt($row['username'], auth_client_ip(), false);
+                ncc_log('WARN', 'auth', 'TOTP re-enrolment rejected', ['user' => $row['username'], 'ip' => auth_client_ip()]);
+                user_api_fail(403, 'Invalid or expired code. Use a fresh code from your app, or a recovery code.');
+            }
+
+            $pending = totp_generate_secret();
+            auth_totp_reenroll_start($uid, $pending);
+            $uri = totp_otpauth_uri($pending, (string)$row['username'], (string)get_config()['app_name']);
+            try {
+                $svg = totp_qr_svg($uri);
+            } catch (Throwable $e) {
+                auth_totp_reenroll_clear();
+                api_log_exception($e, 'user');
+                user_api_fail(500, 'Could not render the QR code. Try again.');
+            }
+            echo json_encode([
+                'ok' => true,
+                'qr_svg' => $svg,
+                'secret' => trim(chunk_split($pending, 4, ' ')),
+                'expires_in' => auth_totp_reenroll_ttl(),
+            ]);
+            break;
+        }
+
+        case 'confirm_totp_reenroll': {
+            $code = trim((string)($_json_body['code'] ?? ''));
+            if ($code === '') user_api_fail(400, 'Enter the 6-digit code from your new app.');
+
+            $uid = get_current_user_id();
+            $stmt = $db->prepare('SELECT username FROM users WHERE id = :id LIMIT 1');
+            $stmt->bindValue(':id', $uid, SQLITE3_INTEGER);
+            $username = (string)($stmt->execute()->fetchArray(SQLITE3_ASSOC)['username'] ?? '');
+            if ($username === '') user_api_fail(404, 'User not found.');
+
+            $pending = auth_totp_reenroll_pending($uid);
+            if ($pending === null) user_api_fail(400, 'No setup in progress. Start again.');
+            if (login_throttle_remaining($username, auth_client_ip()) > 0) {
+                user_api_fail(429, 'Too many attempts. Wait a few minutes and try again.');
+            }
+
+            $res = totp_verify($pending, $code, 0, 1);
+            if (!$res['ok']) {
+                record_login_attempt($username, auth_client_ip(), false);
+                user_api_fail(403, 'That code did not match. Check the time on your phone and try again.');
+            }
+
+            $recovery = totp_generate_recovery_codes(8);
+            $upd = $db->prepare(
+                'UPDATE users SET totp_secret_encrypted = :sec, totp_enabled = 1,
+                 totp_recovery_hashes = :rec, totp_last_step = :step WHERE id = :id'
+            );
+            $upd->bindValue(':sec', encrypt_value($pending), SQLITE3_TEXT);
+            $upd->bindValue(':rec', json_encode($recovery['hashes']), SQLITE3_TEXT);
+            $upd->bindValue(':step', (int)$res['step'], SQLITE3_INTEGER);
+            $upd->bindValue(':id', $uid, SQLITE3_INTEGER);
+            $upd->execute();
+
+            auth_totp_reenroll_clear();
+            // An authenticator swap invalidates every other signed-in session.
+            auth_revoke_user_sessions($db, $uid, true);
+            ncc_audit('user.totp_reenrolled', $username);
+            echo json_encode(['ok' => true, 'codes' => $recovery['plain']]);
+            break;
+        }
+
+        case 'cancel_totp_reenroll': {
+            auth_totp_reenroll_clear();
+            echo json_encode(['ok' => true]);
             break;
         }
 
