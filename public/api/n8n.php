@@ -11,8 +11,9 @@
 require_once __DIR__ . '/../../includes/bootstrap.php';
 require_once __DIR__ . '/../../includes/n8n_catalog.php';
 require_once __DIR__ . '/../../includes/n8n_helpers.php';
+require_once __DIR__ . '/../../includes/n8n_packages.php';
 
-set_time_limit(90);
+set_time_limit(360);
 header('Content-Type: application/json');
 
 if (!is_logged_in()) {
@@ -27,7 +28,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $action = $_GET['action'] ?? '';
-$write_actions = ['save_settings', 'save_advanced', 'save_smtp', 'clear_smtp', 'test_email', 'verify_2fa'];
+$write_actions = ['save_settings', 'save_advanced', 'save_smtp', 'clear_smtp', 'test_email', 'verify_2fa', 'packages_inspect', 'packages_approve', 'packages_remove', 'packages_import'];
 if (in_array($action, $write_actions, true)) {
     api_require_method('POST');
 }
@@ -155,6 +156,242 @@ try {
             break;
         }
 
+        case 'packages_list': {
+            require_permission_api('integrations.n8n.advanced');
+            $rows = n8n_packages_all();
+            foreach ($rows as &$row) {
+                $note = json_decode((string)$row['note'], true);
+                $note = is_array($note) ? $note : [];
+                $row['install_scripts'] = isset($note['install_scripts']) && is_array($note['install_scripts'])
+                    ? array_values($note['install_scripts']) : [];
+                $row['description'] = (string)($note['description'] ?? '');
+                $row['deprecated'] = (string)($note['deprecated'] ?? '');
+                $row['verified'] = !empty($note['verified']);
+            }
+            unset($row);
+            $instRes = n8n_helper_call(['action' => 'packages_installed']);
+            $installed = !empty($instRes['ok']) && is_array($instRes['packages'] ?? null)
+                ? $instRes['packages'] : [];
+            $desired = n8n_packages_desired();
+            $status = n8n_packages_status($installed, $desired);
+            $blockers = n8n_packages_activation_blockers($installed, $desired);
+            $state = n8n_helper_call(['action' => 'status']);
+            $managed = !empty($state['ok']) && !empty($state['packages_managed']);
+            echo json_encode([
+                'ok' => true,
+                'packages' => $rows,
+                'installed' => $installed,
+                'status' => $status,
+                'blockers' => $blockers,
+                'managed' => $managed,
+                'helper_ok' => !empty($instRes['ok']) && !empty($state['ok']),
+            ]);
+            break;
+        }
+
+        case 'packages_inspect': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $name = trim((string)($body['name'] ?? ''));
+            $version = trim((string)($body['version'] ?? ''));
+            if ($name === '' && isset($body['spec']) && is_string($body['spec'])) {
+                [$name, $version] = n8n_package_split_spec($body['spec']);
+            }
+            if (($problem = n8n_package_name_problem($name)) !== null) {
+                throw new InvalidArgumentException($problem);
+            }
+            if (($problem = n8n_package_version_problem($version)) !== null) {
+                throw new InvalidArgumentException($problem);
+            }
+            try {
+                $info = n8n_package_inspect($name, $version);
+            } catch (NccRegistryUnavailable $e) {
+                http_response_code(502);
+                echo json_encode(['ok' => false, 'code' => 'registry_unavailable', 'error' => $e->getMessage()]);
+                break;
+            }
+            echo json_encode(['ok' => true, 'package' => $info]);
+            break;
+        }
+
+        case 'packages_approve': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $name = trim((string)($body['name'] ?? ''));
+            $version = trim((string)($body['version'] ?? ''));
+            if ($name === '' && isset($body['spec']) && is_string($body['spec'])) {
+                [$name, $version] = n8n_package_split_spec($body['spec']);
+            }
+            if (($problem = n8n_package_name_problem($name)) !== null) {
+                throw new InvalidArgumentException($problem);
+            }
+            if (($problem = n8n_package_version_problem($version)) !== null) {
+                throw new InvalidArgumentException($problem);
+            }
+            $allowUnverified = !empty($body['allow_unverified']);
+            $manualIntegrity = trim((string)($body['integrity'] ?? ''));
+            $manual = false;
+            try {
+                $info = n8n_package_inspect($name, $version);
+            } catch (NccRegistryUnavailable $e) {
+                if (!$allowUnverified) {
+                    throw $e;
+                }
+                if (!preg_match('/^sha512-[A-Za-z0-9+\/=]{40,}$/', $manualIntegrity)) {
+                    throw new InvalidArgumentException('Enter the exact sha512 checksum from the publisher when the registry is unreachable.');
+                }
+                $info = [
+                    'name' => $name, 'version' => $version, 'integrity' => $manualIntegrity,
+                    'description' => '', 'author' => '', 'maintainers' => [], 'license' => '',
+                    'published_at' => '', 'unpacked_size' => 0, 'file_count' => 0,
+                    'deprecated' => '', 'install_scripts' => [], 'verified' => false,
+                ];
+                $manual = true;
+            }
+            $existing = n8n_packages_desired();
+            $desired = n8n_packages_merge($existing, [[
+                'name' => $name, 'version' => $version, 'checksum' => (string)$info['integrity'],
+            ]]);
+            $state = n8n_helper_call(['action' => 'status']);
+            if (empty($state['ok'])) {
+                throw new RuntimeException('Could not read the current n8n package state.');
+            }
+            $managed = !empty($state['packages_managed']);
+            if (!$managed) {
+                $instRes = n8n_helper_call(['action' => 'packages_installed']);
+                if (empty($instRes['ok'])) {
+                    throw new RuntimeException('Could not list installed n8n packages.');
+                }
+                $blockers = n8n_packages_activation_blockers($instRes['packages'] ?? [], $desired);
+                if ($blockers) {
+                    http_response_code(409);
+                    echo json_encode([
+                        'ok' => false,
+                        'code' => 'packages_blockers',
+                        'error' => 'Existing community packages are installed but not approved: '
+                            . implode(', ', $blockers) . '. Import them before enabling the managed list.',
+                        'blockers' => $blockers,
+                    ]);
+                    break;
+                }
+            }
+            $res = n8n_helper_call(['action' => 'apply', 'packages' => $desired], 340);
+            if (empty($res['ok'])) {
+                $out = ['error' => $res['error'] ?? 'Could not apply the package list.'];
+                if (!empty($res['blockers'])) {
+                    $out['blockers'] = $res['blockers'];
+                    $out['code'] = 'packages_blockers';
+                }
+                http_response_code(400);
+                echo json_encode($out);
+                break;
+            }
+            n8n_packages_add([
+                'name' => $name, 'version' => $version, 'integrity' => (string)$info['integrity'],
+                'allow_unverified' => $manual ? 1 : 0,
+                'note' => n8n_package_note($info, !$manual),
+                'approved_by' => get_current_user_name(),
+            ]);
+            if (!empty($res['packages_status'])) {
+                n8n_packages_record_status($res['packages_status']);
+            }
+            ncc_audit('integrations.n8n_package_approved', 'n8n', [
+                'name' => $name, 'version' => $version,
+                'verified' => !$manual,
+                'install_scripts' => array_values(array_map('strval', (array)($info['install_scripts'] ?? []))),
+            ]);
+            echo json_encode($res);
+            break;
+        }
+
+        case 'packages_remove': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $id = (int)($body['id'] ?? 0);
+            $row = null;
+            foreach (n8n_packages_all() as $candidate) {
+                if ((int)$candidate['id'] === $id) {
+                    $row = $candidate;
+                    break;
+                }
+            }
+            if ($row === null) {
+                throw new InvalidArgumentException('Package not found.');
+            }
+            $desired = array_values(array_filter(
+                n8n_packages_desired(),
+                static fn(array $pkg): bool => $pkg['name'] !== $row['name']
+            ));
+            $res = n8n_helper_call(['action' => 'apply', 'packages' => $desired], 340);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not apply the package list.']);
+                break;
+            }
+            n8n_packages_remove($id);
+            if (!empty($res['packages_status'])) {
+                n8n_packages_record_status($res['packages_status']);
+            }
+            ncc_audit('integrations.n8n_package_removed', 'n8n', [
+                'name' => $row['name'], 'version' => $row['version'],
+            ]);
+            echo json_encode($res);
+            break;
+        }
+
+        case 'packages_import': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $instRes = n8n_helper_call(['action' => 'packages_installed']);
+            if (empty($instRes['ok'])) {
+                throw new RuntimeException('Could not list installed n8n packages.');
+            }
+            $installed = is_array($instRes['packages'] ?? null) ? $instRes['packages'] : [];
+            $installedByName = [];
+            foreach ($installed as $pkg) {
+                $installedByName[(string)($pkg['name'] ?? '')] = (string)($pkg['version'] ?? '');
+            }
+            $desired = n8n_packages_desired();
+            $blockers = n8n_packages_activation_blockers($installed, $desired);
+            $imported = [];
+            foreach ($blockers as $pkgName) {
+                $pkgVersion = $installedByName[$pkgName] ?? '';
+                if (($problem = n8n_package_name_problem($pkgName)) !== null) {
+                    throw new InvalidArgumentException($problem);
+                }
+                if (($problem = n8n_package_version_problem($pkgVersion)) !== null) {
+                    throw new InvalidArgumentException('Installed ' . $pkgName . ' has an unsupported version.');
+                }
+                $info = n8n_package_inspect($pkgName, $pkgVersion);
+                $desired = n8n_packages_merge($desired, [[
+                    'name' => $pkgName, 'version' => $pkgVersion, 'checksum' => (string)$info['integrity'],
+                ]]);
+                $imported[] = ['name' => $pkgName, 'version' => $pkgVersion, 'info' => $info];
+            }
+            $res = n8n_helper_call(['action' => 'apply', 'packages' => $desired], 340);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not apply the package list.']);
+                break;
+            }
+            foreach ($imported as $item) {
+                n8n_packages_add([
+                    'name' => $item['name'], 'version' => $item['version'],
+                    'integrity' => (string)$item['info']['integrity'], 'allow_unverified' => 0,
+                    'note' => n8n_package_note($item['info'], true),
+                    'approved_by' => get_current_user_name(),
+                ]);
+            }
+            if (!empty($res['packages_status'])) {
+                n8n_packages_record_status($res['packages_status']);
+            }
+            ncc_audit('integrations.n8n_packages_imported', 'n8n', [
+                'packages' => array_map(static fn(array $i): string => $i['name'] . '@' . $i['version'], $imported),
+            ]);
+            echo json_encode($res);
+            break;
+        }
+
         case 'save_smtp': {
             $smtp = n8n_parse_smtp_input(is_array($body['smtp'] ?? null) ? $body['smtp'] : []);
             $res = n8n_helper_call(['action' => 'apply', 'smtp' => $smtp]);
@@ -210,6 +447,12 @@ try {
 } catch (NccSudoRequired $e) {
     http_response_code(403);
     echo json_encode(['error' => $e->getMessage(), 'code' => 'sudo_required']);
+} catch (NccRegistryUnavailable $e) {
+    http_response_code(502);
+    echo json_encode(['error' => $e->getMessage(), 'code' => 'registry_unavailable']);
+} catch (RuntimeException $e) {
+    http_response_code(400);
+    echo json_encode(['error' => $e->getMessage()]);
 } catch (InvalidArgumentException $e) {
     http_response_code(400);
     echo json_encode(['error' => $e->getMessage()]);

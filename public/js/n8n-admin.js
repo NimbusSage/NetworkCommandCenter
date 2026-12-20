@@ -21,6 +21,7 @@ const N8NCFG = {
         document.querySelectorAll('.n8n-subpanel').forEach(panel => {
             panel.classList.toggle('d-none', panel.dataset.n8nPanel !== tab);
         });
+        if (tab === 'packages') this.loadPackages();
     },
 
     async load(showToast = false) {
@@ -60,6 +61,7 @@ const N8NCFG = {
             N8NADMIN.render(d.settings || {});
         }
         this._renderEnv(d);
+        if (this._packagesUnlocked()) this.loadPackages();
 
         const m = d.smtp || {};
         const smtpBadge = document.getElementById('n8n-smtp-badge');
@@ -222,6 +224,365 @@ const N8NCFG = {
         const url = document.getElementById('n8n-oauth-url').textContent.trim();
         if (!url || url === '—') return;
         NCC.copyToClipboard(url);
+    },
+
+    _packagesUnlocked() {
+        const card = document.getElementById('n8n-packages-card');
+        return !!card && card.dataset.n8nCanAdvanced === '1';
+    },
+
+    async _apiJson(url, method = 'GET', data = null) {
+        const opts = {
+            method,
+            headers: { 'X-CSRF-Token': NCC.csrfToken, 'Accept': 'application/json' },
+        };
+        if (data && method !== 'GET') {
+            opts.headers['Content-Type'] = 'application/json';
+            opts.body = JSON.stringify(data);
+        }
+        try {
+            const res = await fetch(url, opts);
+            let body = {};
+            try { body = await res.json(); } catch (e) { body = {}; }
+            return { ok: res.ok, status: res.status, body };
+        } catch (e) {
+            return { ok: false, status: 0, body: { error: e.message || 'Network error.' } };
+        }
+    },
+
+    async _advancedRequest(action, payload, handlers) {
+        const url = '/api/n8n.php?action=' + encodeURIComponent(action);
+        const res = await this._apiJson(url, 'POST', payload || {});
+        if (res.status === 403 && res.body && res.body.code === 'sudo_required') {
+            N8NADMIN._afterSudo = () => this._advancedRequest(action, payload, handlers);
+            N8NADMIN._openSudo();
+            return;
+        }
+        if (!res.ok) {
+            if (handlers && handlers.onError) {
+                handlers.onError(res.status, res.body || {});
+            } else {
+                NCC.toast((res.body && res.body.error) || ('Request failed: ' + res.status), 'error');
+            }
+            return;
+        }
+        if (handlers && handlers.onSuccess) handlers.onSuccess(res.body || {});
+    },
+
+    async loadPackages() {
+        if (!this._packagesUnlocked()) return;
+        const list = document.getElementById('n8n-packages-list');
+        if (!list) return;
+        list.innerHTML = '<span class="text-muted">Loading…</span>';
+        try {
+            const d = await NCC.api('/api/n8n.php?action=packages_list');
+            this._packagesData = d;
+            this._renderPackages(d);
+        } catch (e) {
+            list.innerHTML = '<div class="text-danger">' + this._esc(e.message) + '</div>';
+        }
+    },
+
+    _renderPackages(d) {
+        const blockersEl = document.getElementById('n8n-packages-blockers');
+        const blockers = Array.isArray(d.blockers) ? d.blockers : [];
+        if (blockersEl) {
+            if (!d.managed && blockers.length) {
+                blockersEl.innerHTML = '<i class="fa-solid fa-triangle-exclamation me-1"></i>'
+                    + 'These packages are installed but not approved: '
+                    + blockers.map(k => '<code class="me-1">' + this._esc(k) + '</code>').join('')
+                    + ' Enabling the managed list now would make n8n uninstall them. '
+                    + '<button type="button" class="btn btn-xs btn-danger ms-2" onclick="N8NCFG.importPackages()">'
+                    + '<i class="fa-solid fa-file-import me-1"></i>Import all</button>';
+                blockersEl.classList.remove('d-none');
+            } else {
+                blockersEl.classList.add('d-none');
+                blockersEl.innerHTML = '';
+            }
+        }
+        const list = document.getElementById('n8n-packages-list');
+        if (!list) return;
+        const packages = Array.isArray(d.packages) ? d.packages : [];
+        const statusMap = {};
+        (Array.isArray(d.status) ? d.status : []).forEach(s => {
+            if (s && s.expected !== '') statusMap[s.name] = s;
+        });
+        if (!packages.length) {
+            list.innerHTML = '<div class="text-muted">No approved packages yet.</div>';
+            return;
+        }
+        const rows = packages.map(pkg => {
+            const st = statusMap[pkg.name];
+            let statusHtml = '<span class="badge bg-secondary">Not checked</span>';
+            if (st) {
+                if (st.ok) {
+                    statusHtml = '<span class="badge bg-success">Installed</span>';
+                } else {
+                    const actual = st.actual ? st.actual : 'missing';
+                    statusHtml = '<span class="badge bg-danger">Mismatch: ' + this._esc(actual)
+                        + ' / ' + this._esc(st.expected) + '</span>';
+                }
+            }
+            if (pkg.last_error) {
+                statusHtml += '<div class="text-danger" style="font-size:.68rem">' + this._esc(pkg.last_error) + '</div>';
+            }
+            const scripts = Array.isArray(pkg.install_scripts) ? pkg.install_scripts : [];
+            const scriptWarn = scripts.length
+                ? '<span class="badge bg-warning text-dark">scripts: ' + this._esc(scripts.join(', ')) + '</span>'
+                : '<span class="text-muted">none</span>';
+            const verified = pkg.verified
+                ? '<span class="badge bg-success">Verified</span>'
+                : '<span class="badge bg-secondary">' + (pkg.allow_unverified ? 'Manual checksum' : 'Not verified') + '</span>';
+            const deprecated = pkg.deprecated
+                ? '<div class="text-warning small">' + this._esc(pkg.deprecated) + '</div>' : '';
+            const checksum = pkg.integrity
+                ? '<code title="' + this._esc(pkg.integrity) + '">' + this._esc(pkg.integrity.slice(0, 24)) + '…</code>'
+                : '<span class="text-danger">none</span>';
+            const description = pkg.description
+                ? '<div class="text-muted" style="font-size:.7rem">' + this._esc(pkg.description) + '</div>' : '';
+            return `<tr>
+                <td class="small">
+                    <code>${this._esc(pkg.name)}</code>
+                    ${description}${deprecated}
+                </td>
+                <td class="small"><code>${this._esc(pkg.version)}</code></td>
+                <td class="small">${checksum}<div class="mt-1">${verified}</div></td>
+                <td class="small">${scriptWarn}</td>
+                <td class="small">${statusHtml}
+                    ${pkg.last_checked_at ? '<div class="text-muted" style="font-size:.68rem">checked ' + this._esc(pkg.last_checked_at) + '</div>' : ''}
+                </td>
+                <td class="small text-end text-nowrap">
+                    <button type="button" class="btn btn-xs btn-outline-secondary me-1"
+                            title="Re-apply and reinstall" onclick="N8NCFG.retryPackage(${Number(pkg.id)})">
+                        <i class="fa-solid fa-rotate"></i>
+                    </button>
+                    <button type="button" class="btn btn-xs btn-outline-danger"
+                            title="Remove package" onclick="N8NCFG.removePackage(${Number(pkg.id)})">
+                        <i class="fa-solid fa-trash"></i>
+                    </button>
+                </td>
+            </tr>`;
+        }).join('');
+        const helperNote = d.helper_ok === false
+            ? '<div class="text-warning small mb-2">The n8n helper did not report installed package state; the table shows the approved list only.</div>'
+            : '';
+        list.innerHTML = helperNote + `<div class="table-responsive"><table class="table table-sm align-middle mb-0">
+            <thead><tr><th>Package</th><th>Version</th><th>Checksum</th><th>Install scripts</th><th>Status</th><th></th></tr></thead>
+            <tbody>${rows}</tbody></table></div>`;
+    },
+
+    async inspectPackage() {
+        const input = document.getElementById('n8n-pkg-spec');
+        const result = document.getElementById('n8n-pkg-result');
+        const review = document.getElementById('n8n-pkg-review');
+        const btn = document.getElementById('n8n-pkg-inspect-btn');
+        if (!input || !result || !review) return;
+        const spec = input.value.trim();
+        if (!spec) {
+            NCC.toast('Enter a package as name@version.', 'warn');
+            return;
+        }
+        result.className = 'small mt-2 text-muted';
+        result.textContent = '';
+        review.classList.add('d-none');
+        review.innerHTML = '';
+        this._inspected = null;
+        this._manualSpec = null;
+        const old = btn ? btn.innerHTML : '';
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Inspecting…';
+        }
+        try {
+            await this._advancedRequest('packages_inspect', { spec }, {
+                onSuccess: (d) => {
+                    if (!d.package) return;
+                    this._inspected = d.package;
+                    this._renderInspect(d.package);
+                },
+                onError: (status, body) => {
+                    if (body && body.code === 'registry_unavailable') {
+                        this._showManualInspect(spec, body.error || 'The npm registry is unreachable.');
+                    } else {
+                        result.className = 'small mt-2 text-danger';
+                        result.textContent = body.error || 'Inspection failed.';
+                    }
+                },
+            });
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerHTML = old;
+            }
+        }
+    },
+
+    _formatBytes(n) {
+        n = Number(n || 0);
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+        return (n / (1024 * 1024)).toFixed(1) + ' MiB';
+    },
+
+    _renderInspect(pkg) {
+        const review = document.getElementById('n8n-pkg-review');
+        if (!review) return;
+        const scripts = Array.isArray(pkg.install_scripts) ? pkg.install_scripts : [];
+        const scriptsHtml = scripts.length
+            ? '<span class="text-warning fw-semibold">' + this._esc(scripts.join(', ')) + '</span> (reviewed, will run during install)'
+            : '<span class="text-muted">none</span>';
+        const maintainers = Array.isArray(pkg.maintainers) ? pkg.maintainers.join(', ') : '';
+        const deprecated = pkg.deprecated
+            ? `<tr><th class="text-warning">Deprecated</th><td class="text-warning">${this._esc(pkg.deprecated)}</td></tr>` : '';
+        review.innerHTML = `<h6 class="fw-semibold mb-2"><i class="fa-solid fa-clipboard-check me-1"></i>Review package</h6>
+            <div class="mb-2"><code class="fs-6">${this._esc(pkg.name)}@${this._esc(pkg.version)}</code></div>
+            <p class="small mb-2">${this._esc(pkg.description || 'No description provided.')}</p>
+            <table class="table table-sm small mb-2">
+                <tr><th style="width:180px">Author</th><td>${this._esc(pkg.author || '—')}</td></tr>
+                <tr><th>Maintainers</th><td>${this._esc(maintainers || '—')}</td></tr>
+                <tr><th>License</th><td>${this._esc(pkg.license || '—')}</td></tr>
+                <tr><th>Published</th><td>${this._esc(pkg.published_at || '—')}</td></tr>
+                <tr><th>Unpacked size</th><td>${this._esc(this._formatBytes(pkg.unpacked_size))} · ${Number(pkg.file_count || 0)} files</td></tr>
+                ${deprecated}
+                <tr><th>Install scripts</th><td>${scriptsHtml}</td></tr>
+                <tr><th>Pinned checksum</th><td><code class="small" style="word-break:break-all">${this._esc(pkg.integrity)}</code></td></tr>
+            </table>
+            <div class="alert alert-warning py-2 small">
+                Approving writes the package list to n8n.env and restarts n8n. n8n installs the package as
+                the <code>n8n</code> user. After restart NCC verifies the on-disk version.
+            </div>
+            <button type="button" class="btn btn-sm btn-primary" id="n8n-pkg-approve-btn"
+                    onclick="N8NCFG.approveInspected()">
+                <i class="fa-solid fa-check me-1"></i>Approve and install
+            </button>`;
+        review.classList.remove('d-none');
+    },
+
+    _showManualInspect(spec, message) {
+        const review = document.getElementById('n8n-pkg-review');
+        if (!review) return;
+        this._manualSpec = spec;
+        review.innerHTML = `<h6 class="fw-semibold mb-2"><i class="fa-solid fa-plug-circle-xmark me-1"></i>Registry unavailable</h6>
+            <div class="alert alert-warning py-2 small">${this._esc(message)}</div>
+            <p class="small">You can approve <code>${this._esc(spec)}</code> only with a sha512 checksum you obtained from a trusted source. This approval is marked <strong>not verified</strong>.</p>
+            <div class="row g-2 align-items-end">
+                <div class="col-md-8">
+                    <label class="form-label small mb-1" for="n8n-pkg-manual-integrity">sha512 checksum</label>
+                    <input type="text" id="n8n-pkg-manual-integrity" class="form-control form-control-sm font-monospace"
+                           placeholder="sha512-..." autocomplete="off" spellcheck="false">
+                </div>
+                <div class="col-md-4">
+                    <button type="button" class="btn btn-sm btn-outline-danger w-100" onclick="N8NCFG.approveUnverified()">
+                        <i class="fa-solid fa-triangle-exclamation me-1"></i>Approve unverified
+                    </button>
+                </div>
+            </div>`;
+        review.classList.remove('d-none');
+    },
+
+    _packageApplySuccess(d, message) {
+        const failed = (d.packages_status || []).filter(s => !s.ok);
+        if (failed.length) {
+            NCC.toast('n8n restarted, but ' + failed.length + ' package(s) did not install at the pinned version. Use Retry.', 'warn');
+        } else {
+            NCC.toast(message || 'Package list applied. n8n restarted and is healthy.', 'success');
+        }
+    },
+
+    _approvePayload(payload) {
+        const result = document.getElementById('n8n-pkg-result');
+        this._advancedRequest('packages_approve', payload, {
+            onSuccess: async (d) => {
+                this._packageApplySuccess(d, 'Package approved. n8n restarted.');
+                const review = document.getElementById('n8n-pkg-review');
+                const input = document.getElementById('n8n-pkg-spec');
+                if (review) { review.classList.add('d-none'); review.innerHTML = ''; }
+                if (input) input.value = '';
+                if (result) { result.textContent = ''; }
+                this._inspected = null;
+                this._manualSpec = null;
+                await N8NCFG.load();
+                await this.loadPackages();
+            },
+            onError: (status, body) => {
+                const msg = body.error || 'Could not approve the package.';
+                if (body.code === 'packages_blockers') {
+                    NCC.toast(msg, 'warn');
+                    N8NCFG.loadPackages();
+                    return;
+                }
+                if (result) {
+                    result.className = 'small mt-2 text-danger';
+                    result.textContent = msg;
+                }
+                NCC.toast(msg, 'error');
+            },
+        });
+    },
+
+    approveInspected() {
+        if (!this._inspected) return;
+        const btn = document.getElementById('n8n-pkg-approve-btn');
+        if (btn) btn.disabled = true;
+        const pkg = this._inspected;
+        this._approvePayload({ name: pkg.name, version: pkg.version });
+        setTimeout(() => { if (btn) btn.disabled = false; }, 1500);
+    },
+
+    approveUnverified() {
+        const input = document.getElementById('n8n-pkg-manual-integrity');
+        const result = document.getElementById('n8n-pkg-result');
+        const spec = this._manualSpec;
+        const integrity = input ? input.value.trim() : '';
+        if (!spec) return;
+        if (!/^sha512-[A-Za-z0-9+/=]{40,}$/.test(integrity)) {
+            if (result) {
+                result.className = 'small mt-2 text-danger';
+                result.textContent = 'Enter the full sha512-… checksum.';
+            }
+            return;
+        }
+        this._approvePayload({ spec, allow_unverified: true, integrity });
+    },
+
+    retryPackage(id) {
+        const d = this._packagesData || {};
+        const pkg = (Array.isArray(d.packages) ? d.packages : []).find(p => Number(p.id) === Number(id));
+        if (!pkg) return;
+        this._approvePayload({
+            name: pkg.name, version: pkg.version,
+            allow_unverified: true, integrity: pkg.integrity,
+        });
+    },
+
+    removePackage(id) {
+        const d = this._packagesData || {};
+        const pkg = (Array.isArray(d.packages) ? d.packages : []).find(p => Number(p.id) === Number(id));
+        if (!pkg) return;
+        if (!confirm('Remove ' + pkg.name + '@' + pkg.version + '? n8n uninstalls it on restart.')) return;
+        this._advancedRequest('packages_remove', { id: Number(id) }, {
+            onSuccess: async (res) => {
+                this._packageApplySuccess(res, 'Package removed. n8n restarted.');
+                await N8NCFG.load();
+                await this.loadPackages();
+            },
+            onError: (status, body) => NCC.toast(body.error || 'Could not remove the package.', 'error'),
+        });
+    },
+
+    importPackages() {
+        if (!confirm('Import all installed community packages into the approved list? Each one is inspected and pinned to its installed version.')) return;
+        this._advancedRequest('packages_import', {}, {
+            onSuccess: async (res) => {
+                this._packageApplySuccess(res, 'Installed packages imported and pinned. n8n restarted.');
+                await N8NCFG.load();
+                await this.loadPackages();
+            },
+            onError: (status, body) => {
+                NCC.toast(body.error || 'Could not import the installed packages.', 'error');
+                this.loadPackages();
+            },
+        });
     },
 
     _js(v) {

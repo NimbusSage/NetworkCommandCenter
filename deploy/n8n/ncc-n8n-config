@@ -59,16 +59,28 @@ INTERNAL_ENV_KEYS = {
 }
 _ACTIVE_SECRET_KEYS = set()
 TIER_RANK = {"safe": 0, "advanced": 1, "dangerous": 2, "locked": 99}
-UNPRIVILEGED_ACTIONS = {"catalog_hash", "validate"}
+UNPRIVILEGED_ACTIONS = {"catalog_hash", "validate", "packages_installed"}
 ENCRYPTIONS = {"ssl", "starttls", "none"}
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
 HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
 SAFE_VALUE_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
+PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]{0,63}/)?n8n-nodes-[a-z0-9][a-z0-9._-]{0,63}$")
+PKG_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+PKG_INTEGRITY_RE = re.compile(r"^sha512-[A-Za-z0-9+/=]{40,}$")
 
 
 class ConfigError(Exception):
     pass
+
+
+class PackageBlockers(ConfigError):
+    def __init__(self, blockers):
+        self.blockers = list(blockers)
+        super().__init__(
+            "Refusing to enable managed packages while unapproved packages are installed: "
+            + ", ".join(self.blockers) + ". Import or approve them first."
+        )
 
 
 def fail(message):
@@ -297,6 +309,120 @@ def save_custom_meta(meta):
         raise
 
 
+def validate_packages(raw):
+    if not isinstance(raw, list):
+        raise ConfigError("packages must be a list.")
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ConfigError("Each package must be an object.")
+        if set(item.keys()) - {"name", "version", "checksum"}:
+            raise ConfigError("Unexpected package fields.")
+        name = item.get("name")
+        version = item.get("version")
+        checksum = item.get("checksum")
+        if not isinstance(name, str) or not PKG_NAME_RE.fullmatch(name):
+            raise ConfigError("Invalid package name.")
+        if not isinstance(version, str) or len(version) > 64 or not PKG_VERSION_RE.fullmatch(version):
+            raise ConfigError("Invalid package version.")
+        if not isinstance(checksum, str) or not PKG_INTEGRITY_RE.fullmatch(checksum):
+            raise ConfigError("Invalid package checksum.")
+        if name in seen:
+            raise ConfigError(f"Duplicate package {name}.")
+        seen.add(name)
+        out.append({"name": name, "version": version, "checksum": checksum})
+    return out
+
+
+def packages_json(packages):
+    return json.dumps(packages, separators=(",", ":"), ensure_ascii=False)
+
+
+def packages_node_modules_dirs(values):
+    override = os.environ.get("NCC_N8N_NODE_MODULES", "").strip()
+    if override:
+        return [p for p in override.split(os.pathsep) if p]
+    user_folder = (values.get("N8N_USER_FOLDER") or "/var/lib/n8n").rstrip("/")
+    if os.path.basename(user_folder) == ".n8n":
+        base = user_folder
+    else:
+        base = os.path.join(user_folder, ".n8n")
+    dirs = [os.path.join(base, "nodes", "node_modules")]
+    alt = os.path.join(user_folder, "nodes", "node_modules")
+    if alt not in dirs:
+        dirs.append(alt)
+    return dirs
+
+
+def packages_installed_from_dir(directory):
+    out = []
+    if not os.path.isdir(directory):
+        return out
+    try:
+        entries = sorted(os.listdir(directory))
+    except OSError:
+        return out
+    for entry in entries:
+        if entry.startswith("."):
+            continue
+        candidates = []
+        if entry.startswith("@"):
+            scope_dir = os.path.join(directory, entry)
+            if os.path.isdir(scope_dir):
+                try:
+                    for sub in sorted(os.listdir(scope_dir)):
+                        candidates.append(os.path.join(scope_dir, sub))
+                except OSError:
+                    pass
+        else:
+            candidates.append(os.path.join(directory, entry))
+        for path in candidates:
+            pj = os.path.join(path, "package.json")
+            try:
+                with open(pj, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            name = data.get("name")
+            version = data.get("version")
+            if isinstance(name, str) and isinstance(version, str) and PKG_NAME_RE.fullmatch(name):
+                out.append({"name": name, "version": version})
+    return out
+
+
+def packages_installed(values):
+    merged = {}
+    for directory in packages_node_modules_dirs(values):
+        for pkg in packages_installed_from_dir(directory):
+            merged[pkg["name"]] = pkg["version"]
+    return [{"name": name, "version": merged[name]} for name in sorted(merged)]
+
+
+def packages_verify(desired, values, timeout=60):
+    deadline = time.time() + timeout
+    while True:
+        installed = {p["name"]: p["version"] for p in packages_installed(values)}
+        status = []
+        all_ok = True
+        for pkg in desired:
+            actual = installed.get(pkg["name"], "")
+            ok = actual == pkg["version"]
+            if not ok:
+                all_ok = False
+            status.append({
+                "name": pkg["name"],
+                "expected": pkg["version"],
+                "actual": actual,
+                "ok": ok,
+            })
+        if all_ok or time.time() >= deadline:
+            return status
+        time.sleep(1)
+
+
 def selftest_checks():
     checks = []
 
@@ -348,10 +474,38 @@ def selftest_checks():
         expect_error(lambda: validate_custom_key("N8N_ENCRYPTION_KEY"))
         expect_error(lambda: validate_custom_value("a\nb"))
 
+    def check_packages():
+        good = validate_packages([{
+            "name": "n8n-nodes-demo", "version": "1.2.3",
+            "checksum": "sha512-" + "A" * 86,
+        }])
+        if packages_json(good) != '[{"name":"n8n-nodes-demo","version":"1.2.3","checksum":"sha512-' + "A" * 86 + '"}]':
+            raise AssertionError("packages json mismatch")
+        expect_error(lambda: validate_packages([{"name": "evil", "version": "1.0.0", "checksum": "sha512-" + "A" * 86}]))
+        expect_error(lambda: validate_packages([{"name": "n8n-nodes-demo", "version": "^1.0.0", "checksum": "sha512-" + "A" * 86}]))
+        tmp = tempfile.mkdtemp(prefix="ncc-n8n-pkgs-")
+        try:
+            os.makedirs(os.path.join(tmp, "@acme", "n8n-nodes-x"))
+            with open(os.path.join(tmp, "@acme", "n8n-nodes-x", "package.json"), "w", encoding="utf-8") as fh:
+                json.dump({"name": "@acme/n8n-nodes-x", "version": "2.0.0"}, fh)
+            os.makedirs(os.path.join(tmp, "n8n-nodes-y"))
+            with open(os.path.join(tmp, "n8n-nodes-y", "package.json"), "w", encoding="utf-8") as fh:
+                json.dump({"name": "n8n-nodes-y", "version": "3.0.0"}, fh)
+            got = packages_installed_from_dir(tmp)
+            want = [
+                {"name": "@acme/n8n-nodes-x", "version": "2.0.0"},
+                {"name": "n8n-nodes-y", "version": "3.0.0"},
+            ]
+            if got != want:
+                raise AssertionError(f"installed dir scan mismatch: {got}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     check("parse_environ", check_environ)
     check("mask_changes", check_mask)
     check("verify_effective_mismatch", check_verify)
     check("custom_key_rules", check_custom)
+    check("package_rules", check_packages)
     return checks
 
 
@@ -556,6 +710,8 @@ def write_env(updates, old_text):
         "GENERIC_TIMEZONE", "N8N_LOG_LEVEL", "EXECUTIONS_DATA_PRUNE",
         "EXECUTIONS_DATA_MAX_AGE", "EXECUTIONS_DATA_SAVE_ON_SUCCESS",
         "EXECUTIONS_DATA_SAVE_ON_ERROR", "N8N_PAYLOAD_SIZE_MAX",
+        "N8N_COMMUNITY_PACKAGES_ENABLED", "N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV",
+        "N8N_COMMUNITY_PACKAGES",
     ]
     for key in order:
         if key in updates and key not in seen and updates[key] is not None:
@@ -615,10 +771,11 @@ def wait_health(timeout=45):
     return False
 
 
-def restart_with_rollback(new_text, old_text, expected=None):
-    if new_text == old_text:
+def restart_with_rollback(new_text, old_text, expected=None, health_timeout=45, force_restart=False):
+    if new_text == old_text and not force_restart:
         return True, False, {}
-    write_atomic(new_text)
+    if new_text != old_text:
+        write_atomic(new_text)
     try:
         res = systemctl("restart", SERVICE)
     except Exception as exc:
@@ -627,7 +784,7 @@ def restart_with_rollback(new_text, old_text, expected=None):
     else:
         err = (res.stderr or res.stdout or "").strip()
     mark_restart()
-    if res is None or res.returncode != 0 or not wait_health():
+    if res is None or res.returncode != 0 or not wait_health(health_timeout):
         try:
             write_atomic(old_text)
             systemctl("restart", SERVICE)
@@ -710,6 +867,8 @@ def status_payload(values):
         "settings": settings,
         "custom": custom_list,
         "unmanaged": unmanaged,
+        "packages_enabled": values.get("N8N_COMMUNITY_PACKAGES_ENABLED", "false").lower() == "true",
+        "packages_managed": values.get("N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV", "").lower() == "true",
         "smtp": {
             "configured": bool(host),
             "host": host,
@@ -811,6 +970,19 @@ def _do_apply(payload):
             requested_secret.add(validate_custom_key(raw_key))
     for key in requested_secret:
         _ACTIVE_SECRET_KEYS.add(key)
+    packages_update = None
+    if "packages" in payload:
+        packages_update = validate_packages(payload["packages"])
+        currently_managed = values.get("N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV", "").lower() == "true"
+        if not currently_managed:
+            allowed_names = {p["name"] for p in packages_update}
+            installed = packages_installed(values)
+            blockers = sorted({p["name"] for p in installed if p["name"] not in allowed_names})
+            if blockers:
+                raise PackageBlockers(blockers)
+        updates["N8N_COMMUNITY_PACKAGES_ENABLED"] = "true"
+        updates["N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV"] = "true"
+        updates["N8N_COMMUNITY_PACKAGES"] = packages_json(packages_update)
     if not updates:
         raise ConfigError("No settings were provided.")
     changes = []
@@ -840,14 +1012,24 @@ def _do_apply(payload):
             os.chmod(backup, 0o600)
         except OSError:
             backup = ""
+    force_restart = packages_update is not None
     try:
-        _, restarted, actual = restart_with_rollback(new_text, old_text, expected if changed else None)
+        _, restarted, actual = restart_with_rollback(
+            new_text,
+            old_text,
+            expected if (changed or force_restart) else None,
+            health_timeout=300 if force_restart else 45,
+            force_restart=force_restart,
+        )
     finally:
         if backup:
             try:
                 os.unlink(backup)
             except OSError:
                 pass
+    packages_status = None
+    if packages_update is not None:
+        packages_status = packages_verify(packages_update, read_env())
     if custom_updates:
         meta = load_custom_meta()
         for key, value in custom_updates.items():
@@ -873,6 +1055,8 @@ def _do_apply(payload):
         value = actual.get(key, "")
         effective[key] = "***" if is_secret_key(key) else value
     result["effective"] = effective
+    if packages_status is not None:
+        result["packages_status"] = packages_status
     return result
 
 
@@ -969,8 +1153,18 @@ def main():
             print(json.dumps(do_apply(payload)))
         elif action == "test_email":
             print(json.dumps(do_test_email(payload)))
+        elif action == "packages_installed":
+            try:
+                pkg_values = read_env()
+            except ConfigError:
+                pkg_values = {}
+            print(json.dumps({"ok": True, "packages": packages_installed(pkg_values)}))
         else:
             print(json.dumps(fail("Unknown action.")))
+    except PackageBlockers as exc:
+        out = fail(str(exc))
+        out["blockers"] = exc.blockers
+        print(json.dumps(out))
     except ConfigError as exc:
         print(json.dumps(fail(str(exc))))
     except (OSError, ValueError) as exc:
