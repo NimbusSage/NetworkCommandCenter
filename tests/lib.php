@@ -43,3 +43,34 @@ function fresh_db(): SQLite3 {
     run_migrations($db);
     return $db;
 }
+
+/**
+ * Run the root n8n helper unprivileged against the working-tree catalog.
+ * Used only by tests: validate/catalog_hash/--selftest never require root.
+ */
+function n8n_helper_run(?array $payload, array $env = [], array $args = []): array {
+    $helper = realpath(__DIR__ . '/../deploy/n8n/ncc-n8n-config');
+    if ($helper === false) {
+        return ['ok' => false, 'error' => 'helper not found'];
+    }
+    $cmd = array_merge(['python3', $helper], $args);
+    $spec = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+    $proc = @proc_open($cmd, $spec, $pipes, null, array_merge(getenv(), $env));
+    if (!is_resource($proc)) {
+        return ['ok' => false, 'error' => 'could not start helper'];
+    }
+    if ($payload !== null) {
+        fwrite($pipes[0], json_encode($payload));
+    }
+    fclose($pipes[0]);
+    $out = stream_get_contents($pipes[1]);
+    $err = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    proc_close($proc);
+    $decoded = json_decode(trim((string)$out), true);
+    if (!is_array($decoded)) {
+        return ['ok' => false, 'error' => 'unexpected helper output: ' . trim((string)$out . ' ' . (string)$err)];
+    }
+    return $decoded;
+}

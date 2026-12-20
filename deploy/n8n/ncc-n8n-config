@@ -14,6 +14,7 @@ check and rollback. Secrets are never printed in the response.
 """
 
 import grp
+import hashlib
 import json
 import os
 import re
@@ -34,10 +35,9 @@ VERSION_PATH = "/var/lib/n8n/.ncc-n8n-version"
 HEALTH_URL = "http://127.0.0.1:5678/healthz"
 SERVICE = "ncc-n8n"
 MAX_INPUT = 65536
-
-BOOLS = {"true", "false"}
-LOG_LEVELS = {"error", "warn", "info", "debug"}
-SAVE_MODES = {"none", "all"}
+CATALOG_PATH = os.environ.get("NCC_N8N_CATALOG") or "/usr/local/lib/ncc/n8n-settings.json"
+TIER_RANK = {"safe": 0, "advanced": 1, "dangerous": 2, "locked": 99}
+UNPRIVILEGED_ACTIONS = {"catalog_hash", "validate"}
 ENCRYPTIONS = {"ssl", "starttls", "none"}
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
 HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
@@ -51,6 +51,186 @@ class ConfigError(Exception):
 
 def fail(message):
     return {"ok": False, "error": message}
+
+
+_CATALOG = None
+
+
+def load_catalog():
+    global _CATALOG
+    if _CATALOG is not None:
+        return _CATALOG
+    try:
+        with open(CATALOG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError:
+        raise ConfigError("n8n settings catalog is missing.")
+    except json.JSONDecodeError:
+        raise ConfigError("n8n settings catalog is malformed.")
+    if not isinstance(data, dict) or not isinstance(data.get("settings"), list):
+        raise ConfigError("n8n settings catalog is malformed.")
+    catalog = {}
+    for entry in data["settings"]:
+        if not isinstance(entry, dict) or not entry.get("key"):
+            continue
+        catalog[str(entry["key"])] = entry
+    _CATALOG = catalog
+    return catalog
+
+
+def canonicalize(value):
+    if isinstance(value, dict):
+        return {k: canonicalize(value[k]) for k in sorted(value)}
+    if isinstance(value, list):
+        return [canonicalize(v) for v in value]
+    return value
+
+
+def catalog_hash():
+    cat = {k: canonicalize(v) for k, v in sorted(load_catalog().items())}
+    blob = json.dumps(cat, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def validate_value(entry, raw):
+    key = str(entry.get("key", ""))
+    label = str(entry.get("label") or key)
+    kind = str(entry.get("type", ""))
+
+    if kind == "bool":
+        if isinstance(raw, bool):
+            return "true" if raw else "false"
+        if raw is None:
+            raw = ""
+        if isinstance(raw, (list, dict)):
+            raise ConfigError(f"{label} must be true or false.")
+        v = str(raw).strip().lower()
+        if v in ("1", "true", "on", "yes"):
+            return "true"
+        if v in ("0", "false", "off", "no", ""):
+            return "false"
+        raise ConfigError(f"{label} must be true or false.")
+
+    if kind == "enum":
+        if raw is None:
+            raw = ""
+        if isinstance(raw, (list, dict)):
+            raise ConfigError(f"{label} has an invalid value.")
+        v = str(raw).strip().lower()
+        values = [str(x) for x in entry.get("values", [])]
+        if v not in values:
+            raise ConfigError(f"{label} must be one of: " + ", ".join(values) + ".")
+        return v
+
+    if kind == "int":
+        if isinstance(raw, bool) or isinstance(raw, (list, dict)) or raw is None:
+            raise ConfigError(f"{label} must be a whole number.")
+        v = str(raw).strip()
+        if not re.fullmatch(r"-?\d{1,12}", v):
+            raise ConfigError(f"{label} must be a whole number.")
+        n = int(v)
+        if "min" in entry and n < int(entry["min"]):
+            raise ConfigError(f"{label} must be at least {int(entry['min'])}.")
+        if "max" in entry and n > int(entry["max"]):
+            raise ConfigError(f"{label} must be at most {int(entry['max'])}.")
+        return str(n)
+
+    if kind == "text":
+        if isinstance(raw, bool) or isinstance(raw, (list, dict)) or raw is None:
+            raise ConfigError(f"{label} must be text.")
+        if not isinstance(raw, str) and not isinstance(raw, (int, float)):
+            raise ConfigError(f"{label} must be text.")
+        v = str(raw).strip()
+        if len(v) > 4096:
+            raise ConfigError(f"{label} is too long.")
+        if re.search(r"[\x00-\x1f\x7f]", v):
+            raise ConfigError(f"{label} contains control characters.")
+        prefix = entry.get("prefix")
+        if prefix:
+            prefix = str(prefix)
+            if v == "" or not v.startswith(prefix) or ".." in v:
+                raise ConfigError(f"{label} must start with {prefix}.")
+        if key == "GENERIC_TIMEZONE":
+            if not v or not TZ_RE.match(v):
+                raise ConfigError("Time zone is not valid.")
+            try:
+                ZoneInfo(v)
+            except Exception:
+                raise ConfigError("Time zone is not valid (use an IANA name such as UTC or America/Chicago).")
+        return v
+
+    if kind in ("json", "node_list"):
+        if isinstance(raw, str):
+            try:
+                decoded = json.loads(raw)
+            except json.JSONDecodeError:
+                raise ConfigError(f"{label} must be a JSON list.")
+            if not isinstance(decoded, list):
+                raise ConfigError(f"{label} must be a JSON list.")
+            raw = decoded
+        if not isinstance(raw, list):
+            raise ConfigError(f"{label} must be a list.")
+        if len(raw) > 64:
+            raise ConfigError(f"{label} has too many entries.")
+        known = [str(x) for x in entry.get("known_nodes", [])] if kind == "node_list" else None
+        out = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ConfigError(f"{label} entries must be text.")
+            item = item.strip()
+            if kind == "node_list":
+                if item not in known:
+                    raise ConfigError(f"{label} contains an unknown node type: {item}")
+            elif not re.fullmatch(r"[A-Za-z0-9@._/\-]{1,160}", item):
+                raise ConfigError(f"{label} contains an invalid entry.")
+            if item not in out:
+                out.append(item)
+        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+    raise ConfigError(f"{label} has an unsupported type.")
+
+
+def validate_settings(raw, min_tier="safe"):
+    if not isinstance(raw, dict):
+        raise ConfigError("settings must be an object.")
+    if min_tier not in TIER_RANK:
+        raise ConfigError("Unknown minimum tier.")
+    min_rank = TIER_RANK[min_tier]
+    catalog = load_catalog()
+    out = {}
+    for key, value in raw.items():
+        key = str(key)
+        if key not in catalog:
+            raise ConfigError(f"Unknown n8n setting: {key}")
+        entry = catalog[key]
+        tier = str(entry.get("tier", "locked"))
+        rank = TIER_RANK.get(tier, -1)
+        if tier == "locked" or rank > min_rank or rank < 0:
+            raise ConfigError(f"{entry.get('label', key)} cannot be changed here.")
+        out[key] = validate_value(entry, value)
+    return out
+
+
+def selftest_checks():
+    checks = []
+
+    def check(name, fn):
+        fn()
+        checks.append({"name": name, "ok": True})
+
+    def expect_error(fn):
+        try:
+            fn()
+        except ConfigError:
+            return
+        raise AssertionError("expected ConfigError")
+
+    check("catalog_load", lambda: load_catalog() or (_ for _ in ()).throw(AssertionError("empty catalog")))
+    check("catalog_hash_length", lambda: len(catalog_hash()) == 64 or (_ for _ in ()).throw(AssertionError("bad hash")))
+    check("validate_bool", lambda: validate_value(load_catalog()["EXECUTIONS_DATA_PRUNE"], "1") == "true" or (_ for _ in ()).throw(AssertionError("bool")))
+    check("validate_enum", lambda: validate_value(load_catalog()["N8N_LOG_LEVEL"], "WARN") == "warn" or (_ for _ in ()).throw(AssertionError("enum")))
+    check("validate_locked_rejected", lambda: expect_error(lambda: validate_settings({"N8N_ENCRYPTION_KEY": "x"})))
+    return checks
 
 
 def clean_text(value, field, max_len, allow_empty=True):
@@ -138,6 +318,10 @@ def write_env(updates, old_text):
     for key in order:
         if key in updates and key not in seen and updates[key] is not None:
             out.append(f"{key}={format_value(updates[key])}")
+            seen.add(key)
+    for key, value in updates.items():
+        if key not in seen and value is not None:
+            out.append(f"{key}={format_value(value)}")
     return "\n".join(out) + "\n"
 
 
@@ -266,52 +450,6 @@ def status_payload(values):
             "from_name": from_name,
         },
     }
-
-
-def validate_settings(raw):
-    if not isinstance(raw, dict):
-        raise ConfigError("settings must be an object.")
-    out = {}
-    if "GENERIC_TIMEZONE" in raw:
-        tz = clean_text(raw["GENERIC_TIMEZONE"], "Time zone", 64, allow_empty=False)
-        if not TZ_RE.match(tz):
-            raise ConfigError("Time zone is not valid.")
-        try:
-            ZoneInfo(tz)
-        except Exception:
-            raise ConfigError("Time zone is not valid (use an IANA name such as UTC or America/Chicago).")
-        out["GENERIC_TIMEZONE"] = tz
-    if "N8N_LOG_LEVEL" in raw:
-        v = clean_text(raw["N8N_LOG_LEVEL"], "Log level", 16, allow_empty=False).lower()
-        if v not in LOG_LEVELS:
-            raise ConfigError("Log level must be error, warn, info or debug.")
-        out["N8N_LOG_LEVEL"] = v
-    if "EXECUTIONS_DATA_PRUNE" in raw:
-        v = clean_text(raw["EXECUTIONS_DATA_PRUNE"], "Prune executions", 8, allow_empty=False).lower()
-        if v not in BOOLS:
-            raise ConfigError("Prune executions must be true or false.")
-        out["EXECUTIONS_DATA_PRUNE"] = v
-    if "EXECUTIONS_DATA_MAX_AGE" in raw:
-        v = int(raw["EXECUTIONS_DATA_MAX_AGE"])
-        if v < 1 or v > 8760:
-            raise ConfigError("Execution max age must be between 1 and 8760 hours.")
-        out["EXECUTIONS_DATA_MAX_AGE"] = str(v)
-    if "EXECUTIONS_DATA_SAVE_ON_SUCCESS" in raw:
-        v = clean_text(raw["EXECUTIONS_DATA_SAVE_ON_SUCCESS"], "Save on success", 8, allow_empty=False).lower()
-        if v not in SAVE_MODES:
-            raise ConfigError("Save on success must be none or all.")
-        out["EXECUTIONS_DATA_SAVE_ON_SUCCESS"] = v
-    if "EXECUTIONS_DATA_SAVE_ON_ERROR" in raw:
-        v = clean_text(raw["EXECUTIONS_DATA_SAVE_ON_ERROR"], "Save on error", 8, allow_empty=False).lower()
-        if v not in SAVE_MODES:
-            raise ConfigError("Save on error must be none or all.")
-        out["EXECUTIONS_DATA_SAVE_ON_ERROR"] = v
-    if "N8N_PAYLOAD_SIZE_MAX" in raw:
-        v = int(raw["N8N_PAYLOAD_SIZE_MAX"])
-        if v < 1 or v > 64:
-            raise ConfigError("Payload size limit must be between 1 and 64 MB.")
-        out["N8N_PAYLOAD_SIZE_MAX"] = str(v)
-    return out
 
 
 def validate_smtp(raw, existing):
@@ -451,9 +589,14 @@ def do_test_email(payload):
 
 
 def main():
-    if os.geteuid() != 0:
-        print(json.dumps(fail("This helper must run as root.")))
-        return 1
+    args = sys.argv[1:]
+    if args == ["--selftest"]:
+        try:
+            checks = selftest_checks()
+            print(json.dumps({"ok": True, "checks": checks}))
+        except Exception as exc:
+            print(json.dumps(fail(f"Selftest failed: {exc}")))
+        return 0
     raw = sys.stdin.read(MAX_INPUT + 1)
     if len(raw) > MAX_INPUT:
         print(json.dumps(fail("Request is too large.")))
@@ -467,8 +610,19 @@ def main():
         print(json.dumps(fail("Request must be a JSON object.")))
         return 0
     action = payload.get("action", "")
+    if action not in UNPRIVILEGED_ACTIONS and os.geteuid() != 0:
+        print(json.dumps(fail("This helper must run as root.")))
+        return 1
     try:
-        if action == "status":
+        if action == "catalog_hash":
+            print(json.dumps({"ok": True, "sha256": catalog_hash()}))
+        elif action == "validate":
+            min_tier = payload.get("min_tier", "safe")
+            if not isinstance(min_tier, str):
+                raise ConfigError("Unknown minimum tier.")
+            normalized = validate_settings(payload.get("settings", {}), min_tier)
+            print(json.dumps({"ok": True, "normalized": normalized}))
+        elif action == "status":
             print(json.dumps(status_payload(read_env())))
         elif action == "apply":
             print(json.dumps(do_apply(payload)))
