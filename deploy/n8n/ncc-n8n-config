@@ -13,6 +13,7 @@ written atomically to /etc/n8n/n8n.env, and n8n is restarted with a health
 check and rollback. Secrets are never printed in the response.
 """
 
+import fcntl
 import grp
 import hashlib
 import json
@@ -36,6 +37,11 @@ HEALTH_URL = "http://127.0.0.1:5678/healthz"
 SERVICE = "ncc-n8n"
 MAX_INPUT = 65536
 CATALOG_PATH = os.environ.get("NCC_N8N_CATALOG") or "/usr/local/lib/ncc/n8n-settings.json"
+LOCK_PATH = "/run/lock/ncc-n8n-config.lock"
+LAST_RESTART_PATH = "/run/lock/ncc-n8n-config.last-restart"
+HISTORY_DIR = "/var/lib/ncc/n8n-history"
+RESTART_COOLDOWN = 10
+HISTORY_KEEP = 50
 TIER_RANK = {"safe": 0, "advanced": 1, "dangerous": 2, "locked": 99}
 UNPRIVILEGED_ACTIONS = {"catalog_hash", "validate"}
 ENCRYPTIONS = {"ssl", "starttls", "none"}
@@ -230,7 +236,148 @@ def selftest_checks():
     check("validate_bool", lambda: validate_value(load_catalog()["EXECUTIONS_DATA_PRUNE"], "1") == "true" or (_ for _ in ()).throw(AssertionError("bool")))
     check("validate_enum", lambda: validate_value(load_catalog()["N8N_LOG_LEVEL"], "WARN") == "warn" or (_ for _ in ()).throw(AssertionError("enum")))
     check("validate_locked_rejected", lambda: expect_error(lambda: validate_settings({"N8N_ENCRYPTION_KEY": "x"})))
+
+    def check_environ():
+        got = parse_environ("A=1\x00B=x=y\x00EMPTY=\x00NOEQUALS")
+        want = {"A": "1", "B": "x=y", "EMPTY": ""}
+        if got != want:
+            raise AssertionError("parse_environ mismatch")
+
+    def check_mask():
+        rows = [
+            {"key": "N8N_SMTP_PASS", "old": "a", "new": "b", "secret": False},
+            {"key": "N8N_LOG_LEVEL", "old": "info", "new": "debug", "secret": False},
+        ]
+        masked = mask_changes(rows)
+        if masked[0]["old"] != "***" or masked[0]["new"] != "***":
+            raise AssertionError("secret not masked")
+        if masked[1]["new"] != "debug":
+            raise AssertionError("plain value changed")
+
+    def check_verify():
+        expect_error(lambda: verify_effective({"N8N_LOG_LEVEL": "debug"}, {"N8N_LOG_LEVEL": "info"}))
+        verify_effective({"N8N_LOG_LEVEL": "debug"}, {"N8N_LOG_LEVEL": "debug"})
+
+    check("parse_environ", check_environ)
+    check("mask_changes", check_mask)
+    check("verify_effective_mismatch", check_verify)
     return checks
+
+
+def parse_environ(blob):
+    if isinstance(blob, bytes):
+        blob = blob.decode("utf-8", "replace")
+    out = {}
+    for entry in blob.split("\0"):
+        if "=" not in entry:
+            continue
+        key, value = entry.split("=", 1)
+        if key:
+            out[key] = value
+    return out
+
+
+def is_secret_key(key):
+    entry = load_catalog().get(key)
+    if entry and entry.get("secret") is True:
+        return True
+    return key.endswith(("_PASS", "_TOKEN", "_KEY", "_SECRET"))
+
+
+def mask_changes(changes):
+    out = []
+    for row in changes:
+        item = dict(row)
+        secret = bool(is_secret_key(str(item.get("key", ""))) or item.get("secret"))
+        item["secret"] = secret
+        if secret:
+            item["old"] = "***"
+            item["new"] = "***"
+        out.append(item)
+    return out
+
+
+def verify_effective(expected, actual):
+    for key in sorted(expected):
+        want = expected[key]
+        if want is None:
+            if key in actual and actual[key] != "":
+                raise ConfigError(f"n8n did not drop {key}.")
+        elif actual.get(key) != want:
+            raise ConfigError(f"n8n did not apply {key}.")
+
+
+def lock_acquire():
+    fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def lock_release(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def restart_guard():
+    try:
+        with open(LAST_RESTART_PATH, "r", encoding="utf-8") as fh:
+            last = float(fh.read().strip())
+    except (OSError, ValueError):
+        return
+    if time.time() - last < RESTART_COOLDOWN:
+        raise ConfigError("n8n was restarted less than 10 seconds ago. Try again shortly.")
+
+
+def mark_restart():
+    try:
+        with open(LAST_RESTART_PATH, "w", encoding="utf-8") as fh:
+            fh.write(str(time.time()))
+        os.chmod(LAST_RESTART_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def save_snapshot(action_name, changes):
+    try:
+        os.makedirs(HISTORY_DIR, mode=0o700, exist_ok=True)
+        os.chmod(HISTORY_DIR, 0o700)
+        name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + os.urandom(4).hex() + ".json"
+        path = os.path.join(HISTORY_DIR, name)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"ts": int(time.time()), "action": action_name, "changes": mask_changes(changes)}, fh)
+        files = sorted(f for f in os.listdir(HISTORY_DIR) if f.endswith(".json"))
+        for old in files[:-HISTORY_KEEP]:
+            try:
+                os.unlink(os.path.join(HISTORY_DIR, old))
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def main_pid():
+    try:
+        res = systemctl("show", "-p", "MainPID", "--value", SERVICE)
+    except Exception:
+        return 0
+    try:
+        return int((res.stdout or "").strip())
+    except ValueError:
+        return 0
+
+
+def read_effective_environ():
+    pid = main_pid()
+    if pid <= 0:
+        raise ConfigError("n8n is not running after the restart.")
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            return parse_environ(fh.read())
+    except OSError:
+        raise ConfigError("Could not read the n8n process environment.")
 
 
 def clean_text(value, field, max_len, allow_empty=True):
@@ -373,9 +520,9 @@ def wait_health(timeout=45):
     return False
 
 
-def restart_with_rollback(new_text, old_text):
+def restart_with_rollback(new_text, old_text, expected=None):
     if new_text == old_text:
-        return True, False
+        return True, False, {}
     write_atomic(new_text)
     try:
         res = systemctl("restart", SERVICE)
@@ -384,17 +531,33 @@ def restart_with_rollback(new_text, old_text):
         err = str(exc)
     else:
         err = (res.stderr or res.stdout or "").strip()
+    mark_restart()
     if res is None or res.returncode != 0 or not wait_health():
         try:
             write_atomic(old_text)
             systemctl("restart", SERVICE)
+            mark_restart()
             wait_health(20)
         except Exception:
             pass
         if err:
             print(f"n8n restart error: {err}", file=sys.stderr)
         raise ConfigError("n8n did not pass the health check; previous settings restored.")
-    return True, True
+    actual = {}
+    if expected is not None:
+        try:
+            actual = read_effective_environ()
+            verify_effective(expected, actual)
+        except ConfigError as exc:
+            try:
+                write_atomic(old_text)
+                systemctl("restart", SERVICE)
+                mark_restart()
+                wait_health(20)
+            except Exception:
+                pass
+            raise ConfigError(f"{exc} Previous settings restored.")
+    return True, True, actual
 
 
 def version():
@@ -495,6 +658,14 @@ def validate_smtp(raw, existing):
 
 
 def do_apply(payload):
+    lock = lock_acquire()
+    try:
+        return _do_apply(payload)
+    finally:
+        lock_release(lock)
+
+
+def _do_apply(payload):
     values = read_env()
     with open(ENV_PATH, "r", encoding="utf-8") as fh:
         old_text = fh.read()
@@ -511,8 +682,24 @@ def do_apply(payload):
         updates.update(validate_smtp(payload["smtp"], values))
     if not updates:
         raise ConfigError("No settings were provided.")
+    changes = []
+    expected = {}
+    for key, new_value in updates.items():
+        old_value = values.get(key, "")
+        new_text_value = "" if new_value is None else new_value
+        if old_value != new_text_value:
+            changes.append({
+                "key": key,
+                "old": old_value,
+                "new": new_text_value,
+                "secret": is_secret_key(key),
+            })
+            expected[key] = new_value
     new_text = write_env(updates, old_text)
     changed = new_text != old_text
+    if changed:
+        restart_guard()
+        save_snapshot("apply", changes)
     backup = ""
     if changed:
         backup = ENV_PATH + ".ncc-backup"
@@ -523,7 +710,7 @@ def do_apply(payload):
         except OSError:
             backup = ""
     try:
-        _, restarted = restart_with_rollback(new_text, old_text)
+        _, restarted, actual = restart_with_rollback(new_text, old_text, expected if changed else None)
     finally:
         if backup:
             try:
@@ -532,6 +719,13 @@ def do_apply(payload):
                 pass
     result = status_payload(read_env())
     result["restarted"] = restarted
+    result["changed"] = mask_changes(changes)
+    result["verified"] = True
+    effective = {}
+    for key in expected:
+        value = actual.get(key, "")
+        effective[key] = "***" if is_secret_key(key) else value
+    result["effective"] = effective
     return result
 
 

@@ -27,3 +27,12 @@ test('helper selftest passes', function () {
     assert_true($out['ok'] ?? false, 'selftest failed: ' . json_encode($out));
     assert_true(count($out['checks']) >= 4, 'expected at least 4 checks');
 });
+
+test('helper selftest covers environ parsing and masking', function () {
+    $env = ['NCC_N8N_CATALOG' => realpath(__DIR__ . '/../deploy/n8n/n8n-settings.json')];
+    $out = n8n_helper_run(null, $env, ['--selftest']);
+    $names = array_column($out['checks'] ?? [], 'name');
+    assert_contains($names, 'parse_environ');
+    assert_contains($names, 'mask_changes');
+    assert_contains($names, 'verify_effective_mismatch');
+});
