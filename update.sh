@@ -857,6 +857,8 @@ fi
 # ---- Step 9b: Install the n8n config helper (Integrations -> n8n tab) ----
 if systemctl list-unit-files ncc-n8n.service 2>/dev/null | grep -q '^ncc-n8n.service' && [[ -f "${SCRIPT_DIR}/deploy/n8n/ncc-n8n-config" ]]; then
     install -m 0755 -o root -g root "${SCRIPT_DIR}/deploy/n8n/ncc-n8n-config" /usr/local/bin/ncc-n8n-config
+    install -d -m 0755 -o root -g root /usr/local/lib/ncc
+    install -m 0644 -o root -g root "${SCRIPT_DIR}/deploy/n8n/n8n-settings.json" /usr/local/lib/ncc/n8n-settings.json
     if ! command -v sudo &>/dev/null; then
         if command -v apt-get &>/dev/null; then
             apt-get update -qq >/dev/null 2>&1 || true
@@ -869,7 +871,7 @@ if systemctl list-unit-files ncc-n8n.service 2>/dev/null | grep -q '^ncc-n8n.ser
     fi
     if command -v sudo &>/dev/null && [[ "${WEB_USER:-}" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
         _n8n_sudo_tmp="$(mktemp)"
-        printf '# NetworkCommandCenter: allow the web user to apply allowlisted n8n server settings.\n%s ALL=(root) NOPASSWD: /usr/local/bin/ncc-n8n-config\n' "$WEB_USER" > "$_n8n_sudo_tmp"
+        printf '# NetworkCommandCenter: allow the web user to apply allowlisted n8n server settings.\n%s ALL=(root) NOPASSWD: /usr/local/bin/ncc-n8n-config ""\n' "$WEB_USER" > "$_n8n_sudo_tmp"
         if command -v visudo &>/dev/null && ! visudo -cf "$_n8n_sudo_tmp" >/dev/null 2>&1; then
             rm -f "$_n8n_sudo_tmp"
             warn "Could not validate the sudoers rule for ncc-n8n-config"

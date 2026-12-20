@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . '/../includes/n8n_helpers.php';
+require_once __DIR__ . '/../includes/permissions.php';
 
 test('n8n settings validation accepts safe values and normalizes them', function () {
     $out = n8n_parse_settings_input([
@@ -77,6 +78,40 @@ test('n8n SMTP validation rejects bad host, port, email and control characters',
         try { n8n_parse_smtp_input($input); } catch (InvalidArgumentException $e) { $threw = true; }
         assert_true($threw, 'expected rejection for ' . json_encode($input));
     }
+});
+
+test('custom keys enforce prefix, denylist and value rules', function () {
+    assert_eq('N8N_FOO_BAR', n8n_validate_custom_key('N8N_FOO_BAR'));
+    assert_eq('TZ', n8n_validate_custom_key('TZ'));
+    foreach (['NODE_OPTIONS', 'PATH', 'LD_PRELOAD', 'N8N_ENCRYPTION_KEY', 'NODES_EXCLUDE',
+              'N8N_FOO_FILE', 'FOO_BAR', 'n8n_lower', 'N8N_BAD-DASH'] as $bad) {
+        $threw = false;
+        try { n8n_validate_custom_key($bad); } catch (InvalidArgumentException $e) { $threw = true; }
+        assert_true($threw, "expected rejection of $bad");
+    }
+    assert_eq('a b', n8n_validate_custom_value('a b', false));
+    foreach (["line1\nline2", "\x00", str_repeat('x', 4097)] as $bad) {
+        $threw = false;
+        try { n8n_validate_custom_value($bad, false); } catch (InvalidArgumentException $e) { $threw = true; }
+        assert_true($threw, 'expected value rejection');
+    }
+});
+
+test('sudo mode expires after five minutes', function () {
+    $_SESSION = [];
+    $t = 1_000_000;
+    assert_eq(['ok' => false, 'error' => 'Enter a 6-digit code.'], n8n_sudo_grant(0, $t));
+    assert_true(!n8n_sudo_active($t));
+    $_SESSION['n8n_sudo_until'] = $t + 300;
+    assert_true(n8n_sudo_active($t + 299));
+    assert_true(!n8n_sudo_active($t + 301));
+});
+
+test('advanced permission exists and is admin-only by default', function () {
+    assert_true(array_key_exists('integrations.n8n.advanced', ncc_permissions()));
+    $db = fresh_db();
+    assert_true(permission_granted($db, 'admin', 'integrations.n8n.advanced'));
+    assert_true(!permission_granted($db, 'tech', 'integrations.n8n.advanced'));
 });
 
 test('n8n embed URL uses the current NCC host so the session cookie stays same-site', function () {

@@ -1,0 +1,462 @@
+{
+  "version": 1,
+  "groups": {
+    "runtime":      { "label": "Runtime",             "order": 10 },
+    "executions":   { "label": "Executions & data",   "order": 20 },
+    "security":     { "label": "Security",            "order": 30 },
+    "nodes":        { "label": "Nodes",               "order": 40 },
+    "packages":     { "label": "Community packages",  "order": 50 },
+    "observability":{ "label": "Observability",       "order": 60 }
+  },
+  "settings": [
+    {
+      "key": "GENERIC_TIMEZONE", "group": "runtime", "label": "Time zone",
+      "help": "IANA time zone used for schedules and timestamps.",
+      "type": "text", "default": "UTC", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_LOG_LEVEL", "group": "runtime", "label": "Log level",
+      "help": "How much n8n writes to the journal.",
+      "type": "enum", "values": ["error", "warn", "info", "debug"], "default": "info",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_PAYLOAD_SIZE_MAX", "group": "runtime", "label": "Payload size max (MiB)",
+      "help": "Maximum request payload size, in MiB.",
+      "type": "int", "min": 1, "max": 256, "default": "16",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/endpoints"
+    },
+    {
+      "key": "N8N_FORMDATA_FILE_SIZE_MAX", "group": "runtime", "label": "Form file size max (MiB)",
+      "help": "Maximum file size in form-data webhook payloads, in MiB.",
+      "type": "int", "min": 1, "max": 2048, "default": "200",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/endpoints"
+    },
+    {
+      "key": "N8N_GRACEFUL_SHUTDOWN_TIMEOUT", "group": "runtime", "label": "Graceful shutdown timeout (s)",
+      "help": "How long n8n waits for components to stop before exiting.",
+      "type": "int", "min": 5, "max": 300, "default": "30",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_PROXY_HOPS", "group": "runtime", "label": "Reverse proxy hops",
+      "help": "Number of reverse proxies in front of n8n. NCC already runs one (Caddy).",
+      "type": "int", "min": 0, "max": 5, "default": "1",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_PUSH_BACKEND", "group": "runtime", "label": "Push backend",
+      "help": "How n8n pushes live updates to the editor. Switch to sse if the embedded editor stops updating.",
+      "type": "enum", "values": ["websocket", "sse"], "default": "websocket",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_CONCURRENCY_PRODUCTION_LIMIT", "group": "runtime", "label": "Concurrent production executions",
+      "help": "Maximum simultaneous production executions. -1 disables the limit.",
+      "type": "int", "min": -1, "max": 1000, "default": "-1",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "EXECUTIONS_TIMEOUT", "group": "runtime", "label": "Default workflow timeout (s)",
+      "help": "Default timeout applied to every workflow. -1 disables it.",
+      "type": "int", "min": -1, "max": 86400, "default": "-1",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "EXECUTIONS_TIMEOUT_MAX", "group": "runtime", "label": "Max workflow timeout (s)",
+      "help": "Upper bound a user may set on an individual workflow.",
+      "type": "int", "min": 1, "max": 86400, "default": "3600",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "N8N_ENFORCE_GLOBAL_USER_AGENT", "group": "runtime", "label": "Enforce RFC-compliant User-Agent",
+      "help": "Sends a browser-shaped User-Agent on outbound HTTP requests so firewalls do not block n8n.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_WORKFLOW_AUTODEACTIVATION_ENABLED", "group": "runtime", "label": "Auto-deactivate failing workflows",
+      "help": "Unpublish a workflow after repeated crashed executions.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "N8N_WORKFLOW_AUTODEACTIVATION_MAX_LAST_EXECUTIONS", "group": "runtime", "label": "Crashes before auto-deactivation",
+      "help": "Number of crashed executions before auto-deactivation unpublishes a workflow.",
+      "type": "int", "min": 1, "max": 100, "default": "3",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "N8N_DIAGNOSTICS_ENABLED", "group": "runtime", "label": "Anonymous diagnostics",
+      "help": "Share anonymous telemetry with n8n. Turning it off also disables Ask AI in the Code node.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_VERSION_NOTIFICATIONS_ENABLED", "group": "runtime", "label": "Version notifications",
+      "help": "Let n8n check for new versions and security notices.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_PERSONALIZATION_ENABLED", "group": "runtime", "label": "Personalization questions",
+      "help": "Ask new users personalization questions in the editor.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_HIRING_BANNER_ENABLED", "group": "runtime", "label": "Hiring banner",
+      "help": "Show the n8n hiring banner in the editor.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_TEMPLATES_ENABLED", "group": "runtime", "label": "Workflow templates",
+      "help": "Show the n8n template library in the editor.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_HOST", "group": "runtime", "label": "Host name",
+      "help": "Host n8n believes it is served from.",
+      "type": "text", "default": "", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "Set by the installer to match the private NCC host. Changing it breaks the embedded editor.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_PROTOCOL", "group": "runtime", "label": "Protocol",
+      "help": "Protocol n8n is reached over.",
+      "type": "enum", "values": ["http", "https"], "default": "http",
+      "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "Set by the installer to match the NCC origin. Changing it breaks the embedded editor.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_PORT", "group": "runtime", "label": "Listen port",
+      "help": "Loopback port n8n listens on.",
+      "type": "int", "min": 1, "max": 65535, "default": "5678",
+      "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "Caddy and the NCC health check both point at 5678.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_LISTEN_ADDRESS", "group": "runtime", "label": "Listen address",
+      "help": "Address n8n binds to.",
+      "type": "text", "default": "127.0.0.1", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "Must stay on loopback. Caddy is the only reachable entry point.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_EDITOR_BASE_URL", "group": "runtime", "label": "Editor base URL",
+      "help": "Private URL the editor is served from.",
+      "type": "text", "default": "", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "Set by the installer. Also builds the OAuth redirect URL shown above.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_WEBHOOK_URL", "group": "runtime", "label": "Webhook base URL",
+      "help": "Public URL used for webhooks and forms.",
+      "type": "text", "default": "", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "Set by the installer to the public n8n hostname.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/endpoints"
+    },
+    {
+      "key": "N8N_USER_FOLDER", "group": "runtime", "label": "User folder",
+      "help": "Directory holding n8n's database, nodes and config.",
+      "type": "text", "default": "/var/lib/n8n", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "The systemd unit grants write access only to /var/lib/n8n.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_ENCRYPTION_KEY", "group": "runtime", "label": "Encryption key",
+      "help": "Encrypts stored n8n credentials.",
+      "type": "text", "default": "", "tier": "locked", "restart": true, "secret": true,
+      "locked_reason": "Changing it makes every stored credential undecryptable. Back it up with your data.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_PATH", "group": "runtime", "label": "Base path",
+      "help": "Path prefix n8n is served under.",
+      "type": "text", "default": "/", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "Caddy routes the root path. A sub-path breaks the embedded editor.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_SSL_KEY", "group": "runtime", "label": "TLS key",
+      "help": "TLS key n8n serves directly.",
+      "type": "text", "default": "", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "TLS terminates at Caddy; n8n never serves TLS itself.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_SSL_CERT", "group": "runtime", "label": "TLS certificate",
+      "help": "TLS certificate n8n serves directly.",
+      "type": "text", "default": "", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "TLS terminates at Caddy; n8n never serves TLS itself.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "TZ", "group": "runtime", "label": "Process time zone",
+      "help": "System time zone for the n8n process.",
+      "type": "text", "default": "UTC", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "Kept in sync with GENERIC_TIMEZONE by the installer.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_CONTENT_SECURITY_POLICY", "group": "runtime", "label": "Content Security Policy",
+      "help": "CSP n8n serves on its own pages.",
+      "type": "text", "default": "", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "NCC embeds the editor in an iframe; changing the policy can break framing or nonces.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+    {
+      "key": "EXECUTIONS_MODE", "group": "runtime", "label": "Executions mode",
+      "help": "Regular or queue mode.",
+      "type": "enum", "values": ["regular", "queue"], "default": "regular",
+      "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "Queue mode needs Redis and a separate worker service that NCC does not manage.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "N8N_CUSTOM_EXTENSIONS", "group": "runtime", "label": "Custom extensions path",
+      "help": "Directories holding custom nodes.",
+      "type": "text", "default": "", "tier": "locked", "restart": true, "secret": false,
+      "locked_reason": "Custom code on disk. Use community packages, which are versioned and checksum-pinned.",
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/nodes"
+    },
+
+    {
+      "key": "EXECUTIONS_DATA_PRUNE", "group": "executions", "label": "Prune old executions",
+      "help": "Delete execution data on a rolling basis.",
+      "type": "bool", "default": "true", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "EXECUTIONS_DATA_MAX_AGE", "group": "executions", "label": "Keep executions (hours)",
+      "help": "Age in hours before an execution is pruned.",
+      "type": "int", "min": 1, "max": 8760, "default": "168",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "EXECUTIONS_DATA_PRUNE_MAX_COUNT", "group": "executions", "label": "Max executions kept",
+      "help": "Maximum execution rows kept. 0 means no limit.",
+      "type": "int", "min": 0, "max": 1000000, "default": "10000",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "EXECUTIONS_DATA_SAVE_ON_SUCCESS", "group": "executions", "label": "Save on success",
+      "help": "Store execution data for successful runs.",
+      "type": "enum", "values": ["none", "all"], "default": "none",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "EXECUTIONS_DATA_SAVE_ON_ERROR", "group": "executions", "label": "Save on error",
+      "help": "Store execution data for failed runs.",
+      "type": "enum", "values": ["none", "all"], "default": "all",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "EXECUTIONS_DATA_SAVE_ON_PROGRESS", "group": "executions", "label": "Save on progress",
+      "help": "Store partial execution data after each node.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS", "group": "executions", "label": "Save manual executions",
+      "help": "Store runs started manually from the editor.",
+      "type": "bool", "default": "true", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "EXECUTIONS_DATA_MAX_DISPLAY_SIZE", "group": "executions", "label": "Max display size (bytes)",
+      "help": "Largest execution payload the editor will load. 0 disables the limit.",
+      "type": "int", "min": 0, "max": 1073741824, "default": "104857600",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "N8N_EXECUTION_DATA_STORAGE_MODE", "group": "executions", "label": "Execution data storage",
+      "help": "Store execution data in the database or on local disk.",
+      "type": "enum", "values": ["database", "filesystem"], "default": "database",
+      "tier": "advanced", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+    {
+      "key": "N8N_STORAGE_PATH", "group": "executions", "label": "Storage path",
+      "help": "Directory for filesystem execution data. Must stay under /var/lib/n8n.",
+      "type": "text", "default": "/var/lib/n8n/storage", "prefix": "/var/lib/n8n/",
+      "tier": "advanced", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/executions"
+    },
+
+    {
+      "key": "N8N_BLOCK_ENV_ACCESS_IN_NODE", "group": "security", "label": "Block env access in nodes",
+      "help": "Stops workflow expressions and the Code node from reading environment variables. Turning this off exposes every value in n8n.env to anyone who can edit a workflow, including the encryption key and SMTP password.",
+      "type": "bool", "default": "true", "tier": "dangerous", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+    {
+      "key": "N8N_BLOCK_FILE_ACCESS_TO_N8N_FILES", "group": "security", "label": "Block file access to n8n files",
+      "help": "Stops file nodes from reading .n8n and NCC configuration files.",
+      "type": "bool", "default": "true", "tier": "advanced", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+    {
+      "key": "N8N_RESTRICT_FILE_ACCESS_TO", "group": "security", "label": "Restrict file access to",
+      "help": "Semicolon-separated absolute directories file nodes may touch. Empty uses n8n's default.",
+      "type": "text", "default": "", "tier": "advanced", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+    {
+      "key": "N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS", "group": "security", "label": "Enforce settings file permissions",
+      "help": "Forces the n8n settings file to mode 0600.",
+      "type": "bool", "default": "true", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+    {
+      "key": "N8N_SECURE_COOKIE", "group": "security", "label": "Secure cookies only",
+      "help": "Only send n8n session cookies over HTTPS. Turning this off on an HTTPS deployment weakens session security.",
+      "type": "bool", "default": "true", "tier": "dangerous", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+    {
+      "key": "N8N_SAMESITE_COOKIE", "group": "security", "label": "SameSite cookie policy",
+      "help": "Lax keeps the editor cookie first-party inside the Automations iframe.",
+      "type": "enum", "values": ["strict", "lax", "none"], "default": "lax",
+      "tier": "dangerous", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+    {
+      "key": "N8N_GIT_NODE_DISABLE_BARE_REPOS", "group": "security", "label": "Block Git node bare repos",
+      "help": "Stops the Git node working with bare repositories.",
+      "type": "bool", "default": "true", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+    {
+      "key": "N8N_GIT_NODE_ENABLE_HOOKS", "group": "security", "label": "Allow Git hooks",
+      "help": "Lets the Git node execute Git hooks, which runs arbitrary code on the host.",
+      "type": "bool", "default": "false", "tier": "dangerous", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+    {
+      "key": "N8N_PUBLIC_API_DISABLED", "group": "security", "label": "Disable public API",
+      "help": "Turn off n8n's REST API and its API keys entirely.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_PUBLIC_API_SWAGGERUI_DISABLED", "group": "security", "label": "Disable API playground",
+      "help": "Hide the Swagger UI for the public API.",
+      "type": "bool", "default": "true", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+    {
+      "key": "N8N_MFA_ENFORCED_ENABLED", "group": "security", "label": "Enforce 2FA for n8n users",
+      "help": "Require every n8n user to enrol a second factor. Applies together with the managed security policy switch.",
+      "type": "bool", "default": "false", "tier": "advanced", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+    {
+      "key": "N8N_SECURITY_POLICY_MANAGED_BY_ENV", "group": "security", "label": "Security policy from env",
+      "help": "Lets n8n apply the security policy settings above and lock their editor controls.",
+      "type": "bool", "default": "false", "tier": "advanced", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/security"
+    },
+
+    {
+      "key": "NODES_EXCLUDE", "group": "nodes", "label": "Blocked node types",
+      "help": "Node types n8n will not load at all. This list replaces n8n's default; the two default blocks are always included unless you remove them here.",
+      "type": "node_list",
+      "known_nodes": [
+        "n8n-nodes-base.executeCommand",
+        "n8n-nodes-base.localFileTrigger",
+        "n8n-nodes-base.readWriteFile",
+        "n8n-nodes-base.ssh",
+        "n8n-nodes-base.ftp",
+        "n8n-nodes-base.git",
+        "n8n-nodes-base.executeWorkflow",
+        "n8n-nodes-base.executeWorkflowTrigger"
+      ],
+      "default": "[\"n8n-nodes-base.executeCommand\",\"n8n-nodes-base.localFileTrigger\"]",
+      "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/nodes"
+    },
+
+    {
+      "key": "N8N_COMMUNITY_PACKAGES_ENABLED", "group": "packages", "label": "Enable community packages",
+      "help": "Master switch. NCC keeps this on when you have approved packages.",
+      "type": "bool", "default": "false", "tier": "advanced", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/integrations/community-nodes/installation-and-management/environment-variable-installation"
+    },
+    {
+      "key": "N8N_VERIFIED_PACKAGES_ENABLED", "group": "packages", "label": "Enable verified packages",
+      "help": "Allow packages n8n has verified.",
+      "type": "bool", "default": "true", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/nodes"
+    },
+    {
+      "key": "N8N_UNVERIFIED_PACKAGES_ENABLED", "group": "packages", "label": "Allow unverified packages",
+      "help": "Allow packages n8n has not verified. This is a global switch; n8n has no per-package control.",
+      "type": "bool", "default": "false", "tier": "dangerous", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/integrations/community-nodes/risks"
+    },
+    {
+      "key": "N8N_COMMUNITY_PACKAGES_PREVENT_LOADING", "group": "packages", "label": "Stop loading packages",
+      "help": "Emergency switch: keep installed packages on disk but do not load them at startup.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/nodes"
+    },
+    {
+      "key": "N8N_REINSTALL_MISSING_PACKAGES", "group": "packages", "label": "Reinstall missing packages",
+      "help": "Let n8n reinstall approved packages that are missing on disk at startup.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment"
+    },
+
+    {
+      "key": "N8N_METRICS", "group": "observability", "label": "Prometheus metrics",
+      "help": "Expose /metrics on the loopback listener.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/endpoints"
+    },
+    {
+      "key": "N8N_METRICS_PREFIX", "group": "observability", "label": "Metrics prefix",
+      "help": "Prefix for n8n metric names.",
+      "type": "text", "default": "n8n_", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/endpoints"
+    },
+    {
+      "key": "N8N_METRICS_INCLUDE_DEFAULT_METRICS", "group": "observability", "label": "Include Node.js metrics",
+      "help": "Expose default process and Node.js metrics.",
+      "type": "bool", "default": "true", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/endpoints"
+    },
+    {
+      "key": "N8N_METRICS_INCLUDE_WORKFLOW_ID_LABEL", "group": "observability", "label": "Label metrics by workflow ID",
+      "help": "Add a workflow ID label to workflow metrics.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/endpoints"
+    },
+    {
+      "key": "N8N_METRICS_INCLUDE_NODE_TYPE_LABEL", "group": "observability", "label": "Label metrics by node type",
+      "help": "Add a node type label to node metrics.",
+      "type": "bool", "default": "false", "tier": "safe", "restart": true, "secret": false,
+      "docs": "https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/endpoints"
+    }
+  ]
+}

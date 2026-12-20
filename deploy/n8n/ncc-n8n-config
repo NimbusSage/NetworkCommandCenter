@@ -13,15 +13,20 @@ written atomically to /etc/n8n/n8n.env, and n8n is restarted with a health
 check and rollback. Secrets are never printed in the response.
 """
 
+import fcntl
 import grp
+import hashlib
 import json
 import os
 import re
 import shutil
+import pwd
+import secrets
 import smtplib
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -34,23 +39,1098 @@ VERSION_PATH = "/var/lib/n8n/.ncc-n8n-version"
 HEALTH_URL = "http://127.0.0.1:5678/healthz"
 SERVICE = "ncc-n8n"
 MAX_INPUT = 65536
-
-BOOLS = {"true", "false"}
-LOG_LEVELS = {"error", "warn", "info", "debug"}
-SAVE_MODES = {"none", "all"}
+CATALOG_PATH = os.environ.get("NCC_N8N_CATALOG") or "/usr/local/lib/ncc/n8n-settings.json"
+LOCK_PATH = "/run/lock/ncc-n8n-config.lock"
+LAST_RESTART_PATH = "/run/lock/ncc-n8n-config.last-restart"
+HISTORY_DIR = "/var/lib/ncc/n8n-history"
+CUSTOM_META_PATH = "/var/lib/ncc/n8n-custom-keys.json"
+RESTART_COOLDOWN = 10
+HISTORY_KEEP = 50
+CUSTOM_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+CUSTOM_SPECIAL_KEYS = {"TZ", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+CUSTOM_RESERVED_KEYS = {
+    "NODE_OPTIONS", "PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH",
+    "BASH_ENV", "ENV", "SHELL", "IFS", "N8N_CONFIG_FILES", "NODES_EXCLUDE", "NODES_INCLUDE",
+    "N8N_EMAIL_MODE", "N8N_SMTP_HOST", "N8N_SMTP_PORT", "N8N_SMTP_SSL", "N8N_SMTP_STARTTLS",
+    "N8N_SMTP_USER", "N8N_SMTP_PASS", "N8N_SMTP_SENDER",
+    "N8N_COMMUNITY_PACKAGES", "N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV",
+}
+INTERNAL_ENV_KEYS = {
+    "N8N_EMAIL_MODE", "N8N_SMTP_HOST", "N8N_SMTP_PORT", "N8N_SMTP_SSL", "N8N_SMTP_STARTTLS",
+    "N8N_SMTP_USER", "N8N_SMTP_PASS", "N8N_SMTP_SENDER",
+    "N8N_COMMUNITY_PACKAGES", "N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV",
+}
+_ACTIVE_SECRET_KEYS = set()
+BACKUP_ROOT = os.environ.get("NCC_N8N_BACKUP_ROOT") or "/var/backups/ncc-n8n"
+MANUAL_BACKUP_DIR = os.path.join(BACKUP_ROOT, "manual")
+EXPORT_DIR = os.environ.get("NCC_N8N_EXPORT_DIR") or "/run/ncc-n8n-export"
+INSTALL_DIR_FILE = os.environ.get("NCC_N8N_INSTALL_DIR_FILE") or "/etc/ncc/install-dir"
+PREVIOUS_VERSION_PATH = "/var/lib/n8n/.ncc-n8n-previous-version"
+N8N_DATA_DIR = "/var/lib/n8n/.n8n"
+N8N_HOME_DIR = "/var/lib/n8n"
+BACKUP_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6,12}$")
+UPDATE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+MAX_MANUAL_BACKUPS = 10
+EXPORT_TOKEN_RE = re.compile(r"^[a-f0-9]{32}$")
+TIER_RANK = {"safe": 0, "advanced": 1, "dangerous": 2, "locked": 99}
+UNPRIVILEGED_ACTIONS = {"catalog_hash", "validate", "packages_installed"}
 ENCRYPTIONS = {"ssl", "starttls", "none"}
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
 HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
 SAFE_VALUE_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
+PKG_NAME_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._-]{0,63}/)?n8n-nodes-[a-z0-9][a-z0-9._-]{0,63}$")
+PKG_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+PKG_INTEGRITY_RE = re.compile(r"^sha512-[A-Za-z0-9+/=]{40,}$")
 
 
 class ConfigError(Exception):
     pass
 
 
+class PackageBlockers(ConfigError):
+    def __init__(self, blockers):
+        self.blockers = list(blockers)
+        super().__init__(
+            "Refusing to enable managed packages while unapproved packages are installed: "
+            + ", ".join(self.blockers) + ". Import or approve them first."
+        )
+
+
 def fail(message):
     return {"ok": False, "error": message}
+
+
+_CATALOG = None
+
+
+def load_catalog():
+    global _CATALOG
+    if _CATALOG is not None:
+        return _CATALOG
+    try:
+        with open(CATALOG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError:
+        raise ConfigError("n8n settings catalog is missing.")
+    except json.JSONDecodeError:
+        raise ConfigError("n8n settings catalog is malformed.")
+    if not isinstance(data, dict) or not isinstance(data.get("settings"), list):
+        raise ConfigError("n8n settings catalog is malformed.")
+    catalog = {}
+    for entry in data["settings"]:
+        if not isinstance(entry, dict) or not entry.get("key"):
+            continue
+        catalog[str(entry["key"])] = entry
+    _CATALOG = catalog
+    return catalog
+
+
+def canonicalize(value):
+    if isinstance(value, dict):
+        return {k: canonicalize(value[k]) for k in sorted(value)}
+    if isinstance(value, list):
+        return [canonicalize(v) for v in value]
+    return value
+
+
+def catalog_hash():
+    cat = {k: canonicalize(v) for k, v in sorted(load_catalog().items())}
+    blob = json.dumps(cat, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def validate_value(entry, raw):
+    key = str(entry.get("key", ""))
+    label = str(entry.get("label") or key)
+    kind = str(entry.get("type", ""))
+
+    if kind == "bool":
+        if isinstance(raw, bool):
+            return "true" if raw else "false"
+        if raw is None:
+            raw = ""
+        if isinstance(raw, (list, dict)):
+            raise ConfigError(f"{label} must be true or false.")
+        v = str(raw).strip().lower()
+        if v in ("1", "true", "on", "yes"):
+            return "true"
+        if v in ("0", "false", "off", "no", ""):
+            return "false"
+        raise ConfigError(f"{label} must be true or false.")
+
+    if kind == "enum":
+        if raw is None:
+            raw = ""
+        if isinstance(raw, (list, dict)):
+            raise ConfigError(f"{label} has an invalid value.")
+        v = str(raw).strip().lower()
+        values = [str(x) for x in entry.get("values", [])]
+        if v not in values:
+            raise ConfigError(f"{label} must be one of: " + ", ".join(values) + ".")
+        return v
+
+    if kind == "int":
+        if isinstance(raw, bool) or isinstance(raw, (list, dict)) or raw is None:
+            raise ConfigError(f"{label} must be a whole number.")
+        v = str(raw).strip()
+        if not re.fullmatch(r"-?\d{1,12}", v):
+            raise ConfigError(f"{label} must be a whole number.")
+        n = int(v)
+        if "min" in entry and n < int(entry["min"]):
+            raise ConfigError(f"{label} must be at least {int(entry['min'])}.")
+        if "max" in entry and n > int(entry["max"]):
+            raise ConfigError(f"{label} must be at most {int(entry['max'])}.")
+        return str(n)
+
+    if kind == "text":
+        if isinstance(raw, bool) or isinstance(raw, (list, dict)) or raw is None:
+            raise ConfigError(f"{label} must be text.")
+        if not isinstance(raw, str) and not isinstance(raw, (int, float)):
+            raise ConfigError(f"{label} must be text.")
+        v = str(raw).strip()
+        if len(v) > 4096:
+            raise ConfigError(f"{label} is too long.")
+        if re.search(r"[\x00-\x1f\x7f]", v):
+            raise ConfigError(f"{label} contains control characters.")
+        prefix = entry.get("prefix")
+        if prefix:
+            prefix = str(prefix)
+            if v == "" or not v.startswith(prefix) or ".." in v:
+                raise ConfigError(f"{label} must start with {prefix}.")
+        if key == "GENERIC_TIMEZONE":
+            if not v or not TZ_RE.match(v):
+                raise ConfigError("Time zone is not valid.")
+            try:
+                ZoneInfo(v)
+            except Exception:
+                raise ConfigError("Time zone is not valid (use an IANA name such as UTC or America/Chicago).")
+        return v
+
+    if kind in ("json", "node_list"):
+        if isinstance(raw, str):
+            try:
+                decoded = json.loads(raw)
+            except json.JSONDecodeError:
+                raise ConfigError(f"{label} must be a JSON list.")
+            if not isinstance(decoded, list):
+                raise ConfigError(f"{label} must be a JSON list.")
+            raw = decoded
+        if not isinstance(raw, list):
+            raise ConfigError(f"{label} must be a list.")
+        if len(raw) > 64:
+            raise ConfigError(f"{label} has too many entries.")
+        known = [str(x) for x in entry.get("known_nodes", [])] if kind == "node_list" else None
+        out = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ConfigError(f"{label} entries must be text.")
+            item = item.strip()
+            if kind == "node_list":
+                if item not in known:
+                    raise ConfigError(f"{label} contains an unknown node type: {item}")
+            elif not re.fullmatch(r"[A-Za-z0-9@._/\-]{1,160}", item):
+                raise ConfigError(f"{label} contains an invalid entry.")
+            if item not in out:
+                out.append(item)
+        return json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+
+    raise ConfigError(f"{label} has an unsupported type.")
+
+
+def validate_settings(raw, min_tier="safe"):
+    if not isinstance(raw, dict):
+        raise ConfigError("settings must be an object.")
+    if min_tier not in TIER_RANK:
+        raise ConfigError("Unknown minimum tier.")
+    min_rank = TIER_RANK[min_tier]
+    catalog = load_catalog()
+    out = {}
+    for key, value in raw.items():
+        key = str(key)
+        if key not in catalog:
+            raise ConfigError(f"Unknown n8n setting: {key}")
+        entry = catalog[key]
+        tier = str(entry.get("tier", "locked"))
+        rank = TIER_RANK.get(tier, -1)
+        if tier == "locked" or rank > min_rank or rank < 0:
+            raise ConfigError(f"{entry.get('label', key)} cannot be changed here.")
+        out[key] = validate_value(entry, value)
+    return out
+
+
+def validate_custom_key(key):
+    if not isinstance(key, str) or not CUSTOM_KEY_RE.fullmatch(key):
+        raise ConfigError("Custom key must be 2 to 64 uppercase letters, digits or underscores.")
+    if key == "TZ":
+        return key
+    prefix_ok = key.startswith(("N8N_", "GENERIC_", "EXECUTIONS_"))
+    if not prefix_ok and key not in CUSTOM_SPECIAL_KEYS:
+        raise ConfigError("Custom keys must start with N8N_, GENERIC_ or EXECUTIONS_, or be TZ or an approved proxy key.")
+    if key.endswith("_FILE"):
+        raise ConfigError("Keys ending in _FILE are not allowed.")
+    if key.startswith("NPM_CONFIG_"):
+        raise ConfigError("NPM_CONFIG_ keys are not allowed.")
+    if key in CUSTOM_RESERVED_KEYS or key in load_catalog():
+        raise ConfigError(f"{key} is reserved or managed by the settings catalog.")
+    return key
+
+
+def validate_custom_value(value):
+    if isinstance(value, bool) or isinstance(value, (list, dict)) or value is None:
+        raise ConfigError("Custom value must be text.")
+    if not isinstance(value, (str, int, float)):
+        raise ConfigError("Custom value must be text.")
+    value = str(value)
+    if len(value) > 4096:
+        raise ConfigError("Custom value is too long (max 4096 characters).")
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise ConfigError("Custom value contains control characters or newlines.")
+    return value
+
+
+def load_custom_meta():
+    try:
+        with open(CUSTOM_META_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for key, meta in data.items():
+        if isinstance(key, str) and isinstance(meta, dict):
+            out[key] = {"secret": bool(meta.get("secret"))}
+    return out
+
+
+def save_custom_meta(meta):
+    directory = os.path.dirname(CUSTOM_META_PATH)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".n8n-custom-keys.", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, CUSTOM_META_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def validate_packages(raw):
+    if not isinstance(raw, list):
+        raise ConfigError("packages must be a list.")
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ConfigError("Each package must be an object.")
+        if set(item.keys()) - {"name", "version", "checksum"}:
+            raise ConfigError("Unexpected package fields.")
+        name = item.get("name")
+        version = item.get("version")
+        checksum = item.get("checksum")
+        if not isinstance(name, str) or not PKG_NAME_RE.fullmatch(name):
+            raise ConfigError("Invalid package name.")
+        if not isinstance(version, str) or len(version) > 64 or not PKG_VERSION_RE.fullmatch(version):
+            raise ConfigError("Invalid package version.")
+        if not isinstance(checksum, str) or not PKG_INTEGRITY_RE.fullmatch(checksum):
+            raise ConfigError("Invalid package checksum.")
+        if name in seen:
+            raise ConfigError(f"Duplicate package {name}.")
+        seen.add(name)
+        out.append({"name": name, "version": version, "checksum": checksum})
+    return out
+
+
+def packages_json(packages):
+    return json.dumps(packages, separators=(",", ":"), ensure_ascii=False)
+
+
+def packages_node_modules_dirs(values):
+    override = os.environ.get("NCC_N8N_NODE_MODULES", "").strip()
+    if override:
+        return [p for p in override.split(os.pathsep) if p]
+    user_folder = (values.get("N8N_USER_FOLDER") or "/var/lib/n8n").rstrip("/")
+    if os.path.basename(user_folder) == ".n8n":
+        base = user_folder
+    else:
+        base = os.path.join(user_folder, ".n8n")
+    dirs = [os.path.join(base, "nodes", "node_modules")]
+    alt = os.path.join(user_folder, "nodes", "node_modules")
+    if alt not in dirs:
+        dirs.append(alt)
+    return dirs
+
+
+def packages_installed_from_dir(directory):
+    out = []
+    if not os.path.isdir(directory):
+        return out
+    try:
+        entries = sorted(os.listdir(directory))
+    except OSError:
+        return out
+    for entry in entries:
+        if entry.startswith("."):
+            continue
+        candidates = []
+        if entry.startswith("@"):
+            scope_dir = os.path.join(directory, entry)
+            if os.path.isdir(scope_dir):
+                try:
+                    for sub in sorted(os.listdir(scope_dir)):
+                        candidates.append(os.path.join(scope_dir, sub))
+                except OSError:
+                    pass
+        else:
+            candidates.append(os.path.join(directory, entry))
+        for path in candidates:
+            pj = os.path.join(path, "package.json")
+            try:
+                with open(pj, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            name = data.get("name")
+            version = data.get("version")
+            if isinstance(name, str) and isinstance(version, str) and PKG_NAME_RE.fullmatch(name):
+                out.append({"name": name, "version": version})
+    return out
+
+
+def packages_installed(values):
+    merged = {}
+    for directory in packages_node_modules_dirs(values):
+        for pkg in packages_installed_from_dir(directory):
+            merged[pkg["name"]] = pkg["version"]
+    return [{"name": name, "version": merged[name]} for name in sorted(merged)]
+
+
+def packages_verify(desired, values, timeout=60):
+    deadline = time.time() + timeout
+    while True:
+        installed = {p["name"]: p["version"] for p in packages_installed(values)}
+        status = []
+        all_ok = True
+        for pkg in desired:
+            actual = installed.get(pkg["name"], "")
+            ok = actual == pkg["version"]
+            if not ok:
+                all_ok = False
+            status.append({
+                "name": pkg["name"],
+                "expected": pkg["version"],
+                "actual": actual,
+                "ok": ok,
+            })
+        if all_ok or time.time() >= deadline:
+            return status
+        time.sleep(1)
+
+
+def valid_backup_id(backup_id):
+    return isinstance(backup_id, str) and bool(BACKUP_ID_RE.fullmatch(backup_id))
+
+
+def valid_update_version(ver):
+    return isinstance(ver, str) and len(ver) <= 64 and bool(UPDATE_VERSION_RE.fullmatch(ver))
+
+
+def sanitize_log_lines(lines):
+    out = []
+    for line in lines:
+        text = ANSI_RE.sub("", str(line))
+        text = CONTROL_RE.sub("", text)
+        out.append(text[:2000].rstrip("\r\n"))
+    return out
+
+
+def backup_paths(backup_id):
+    if not valid_backup_id(backup_id):
+        raise ConfigError("Backup id is not valid.")
+    base = os.path.join(MANUAL_BACKUP_DIR, backup_id)
+    return base + ".tar.gz", base + ".json"
+
+
+def backup_manifest(backup_id):
+    _, manifest_path = backup_paths(backup_id)
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def backup_entry(backup_id):
+    archive, _ = backup_paths(backup_id)
+    try:
+        st = os.stat(archive)
+    except OSError:
+        return None
+    manifest = backup_manifest(backup_id)
+    return {
+        "id": backup_id,
+        "size": st.st_size,
+        "created_at": int(manifest.get("ts") or st.st_mtime),
+        "kind": "manual",
+        "sha256": str(manifest.get("sha256") or ""),
+    }
+
+
+def do_backup_list(payload):
+    entries = []
+    if os.path.isdir(MANUAL_BACKUP_DIR):
+        try:
+            names = os.listdir(MANUAL_BACKUP_DIR)
+        except OSError:
+            names = []
+        for name in names:
+            if not name.endswith(".tar.gz"):
+                continue
+            backup_id = name[:-len(".tar.gz")]
+            if not valid_backup_id(backup_id):
+                continue
+            entry = backup_entry(backup_id)
+            if entry:
+                entries.append(entry)
+    entries.sort(key=lambda e: (e["created_at"], e["id"]), reverse=True)
+    return {"ok": True, "backups": entries}
+
+
+def trim_manual_backups():
+    listing = do_backup_list({}).get("backups", [])
+    for old in listing[MAX_MANUAL_BACKUPS:]:
+        archive, manifest = backup_paths(old["id"])
+        for path in (archive, manifest):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def archive_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def do_backup_create(payload):
+    lock = lock_acquire()
+    try:
+        os.makedirs(MANUAL_BACKUP_DIR, mode=0o700, exist_ok=True)
+        os.chmod(MANUAL_BACKUP_DIR, 0o700)
+        backup_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + os.urandom(3).hex()
+        archive, manifest_path = backup_paths(backup_id)
+        tmp = os.path.join(MANUAL_BACKUP_DIR, "." + backup_id + ".tmp")
+        res = systemctl("stop", SERVICE)
+        if res.returncode != 0:
+            raise ConfigError("Could not stop n8n for the backup.")
+        created = False
+        try:
+            with tarfile.open(tmp, "w:gz") as tar:
+                if not os.path.isdir(N8N_DATA_DIR):
+                    raise ConfigError("The n8n data directory is missing.")
+                tar.add(N8N_DATA_DIR, arcname=".n8n")
+                tar.add(ENV_PATH, arcname="n8n.env")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, archive)
+            os.chmod(archive, 0o600)
+            sha = archive_sha256(archive)
+            manifest = {
+                "id": backup_id,
+                "ts": int(time.time()),
+                "kind": "manual",
+                "size": os.path.getsize(archive),
+                "sha256": sha,
+                "includes": [".n8n", "n8n.env"],
+            }
+            fd = os.open(manifest_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(manifest, fh)
+            created = True
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            try:
+                os.unlink(archive)
+                os.unlink(manifest_path)
+            except OSError:
+                pass
+            systemctl("start", SERVICE)
+            wait_health(30)
+            raise
+        started = systemctl("start", SERVICE)
+        if started.returncode != 0 or not wait_health(60):
+            for path in (archive, manifest_path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            try:
+                systemctl("restart", SERVICE)
+                wait_health(30)
+            except Exception:
+                pass
+            raise ConfigError("n8n did not pass the health check after the backup; the new backup was removed.")
+        trim_manual_backups()
+        entry = backup_entry(backup_id) or {"id": backup_id}
+        return {"ok": True, "backup": entry, "message": "Backup created."}
+    finally:
+        lock_release(lock)
+
+
+def stop_for_restore():
+    res = systemctl("stop", SERVICE)
+    if res.returncode != 0:
+        raise ConfigError("Could not stop n8n for the restore.")
+
+
+def safe_extract_backup(archive, dest):
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            members = []
+            symlinks = []
+            for m in tar.getmembers():
+                name = m.name
+                while name.startswith("./"):
+                    name = name[2:]
+                if name == "":
+                    continue
+                if name != "n8n.env" and name != ".n8n" and not name.startswith(".n8n/"):
+                    raise ConfigError("Backup archive contains an unexpected path.")
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise ConfigError("Backup archive contains an unsafe path.")
+                if m.islnk() or m.isdev() or m.isfifo():
+                    raise ConfigError("Backup archive contains an unsupported entry type.")
+                if m.issym():
+                    link = m.linkname
+                    if not link or os.path.isabs(link):
+                        raise ConfigError("Backup archive contains an unsafe symlink.")
+                    normalized = os.path.normpath(os.path.join(os.path.dirname(name), link))
+                    if not normalized.startswith(".n8n/") and normalized != ".n8n":
+                        raise ConfigError("Backup archive contains an unsafe symlink.")
+                    symlinks.append((name, link))
+                m.name = name
+                members.append(m)
+            for m in members:
+                target = os.path.join(dest, m.name)
+                if m.isdir():
+                    os.makedirs(target, mode=0o700, exist_ok=True)
+                    os.chmod(target, (m.mode & 0o777) | 0o700)
+                elif m.isfile():
+                    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                    src = tar.extractfile(m)
+                    if src is None:
+                        continue
+                    with open(target, "wb") as fh:
+                        shutil.copyfileobj(src, fh)
+                    os.chmod(target, (m.mode & 0o777) | 0o600)
+            for name, link in symlinks:
+                target = os.path.join(dest, name)
+                os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                os.symlink(link, target)
+    except tarfile.TarError:
+        raise ConfigError("The backup archive could not be read.")
+
+
+def chown_tree(path, uid, gid):
+    os.chown(path, uid, gid)
+    for root, dirs, files in os.walk(path):
+        for name in dirs + files:
+            try:
+                os.lchown(os.path.join(root, name), uid, gid)
+            except OSError:
+                pass
+
+
+def do_backup_restore(payload):
+    backup_id = payload.get("id", "")
+    if not valid_backup_id(backup_id):
+        raise ConfigError("Backup id is not valid.")
+    archive, _ = backup_paths(backup_id)
+    if not os.path.isfile(archive):
+        raise ConfigError("Backup not found.")
+    try:
+        n8n_uid = pwd.getpwnam("n8n").pw_uid
+        n8n_gid = grp.getgrnam("n8n").gr_gid
+    except KeyError:
+        raise ConfigError("The n8n user or group does not exist.")
+    lock = lock_acquire()
+    tmp = ""
+    aside_dir = os.path.join(N8N_HOME_DIR, ".n8n.pre-restore-" + backup_id)
+    aside_env = ENV_PATH + ".pre-restore-" + backup_id
+    try:
+        stop_for_restore()
+        try:
+            tmp = tempfile.mkdtemp(prefix=".restore-", dir=N8N_HOME_DIR)
+            safe_extract_backup(archive, tmp)
+            extracted_data = os.path.join(tmp, ".n8n")
+            extracted_env = os.path.join(tmp, "n8n.env")
+            if not os.path.isdir(extracted_data) or not os.path.isfile(extracted_env):
+                raise ConfigError("The backup archive is incomplete.")
+        except Exception:
+            try:
+                systemctl("start", SERVICE)
+                wait_health(30)
+            except Exception:
+                pass
+            raise
+        moved = False
+        had_data = os.path.isdir(N8N_DATA_DIR)
+        had_env = os.path.isfile(ENV_PATH)
+        try:
+            if had_data:
+                os.replace(N8N_DATA_DIR, aside_dir)
+            if had_env:
+                os.replace(ENV_PATH, aside_env)
+            moved = True
+            os.replace(extracted_data, N8N_DATA_DIR)
+            os.replace(extracted_env, ENV_PATH)
+            chown_tree(N8N_DATA_DIR, n8n_uid, n8n_gid)
+            os.chown(ENV_PATH, 0, n8n_gid)
+            os.chmod(ENV_PATH, 0o640)
+        except Exception:
+            try:
+                if os.path.isdir(N8N_DATA_DIR) and moved:
+                    shutil.rmtree(N8N_DATA_DIR, ignore_errors=True)
+                if os.path.isfile(ENV_PATH) and moved:
+                    os.unlink(ENV_PATH)
+                if moved and os.path.isdir(aside_dir):
+                    os.replace(aside_dir, N8N_DATA_DIR)
+                if moved and os.path.isfile(aside_env):
+                    os.replace(aside_env, ENV_PATH)
+            except OSError:
+                pass
+            systemctl("start", SERVICE)
+            wait_health(30)
+            raise
+        started = systemctl("start", SERVICE)
+        if started.returncode != 0 or not wait_health(90):
+            shutil.rmtree(N8N_DATA_DIR, ignore_errors=True)
+            if os.path.isfile(ENV_PATH):
+                try:
+                    os.unlink(ENV_PATH)
+                except OSError:
+                    pass
+            if os.path.isdir(aside_dir):
+                os.replace(aside_dir, N8N_DATA_DIR)
+            if os.path.isfile(aside_env):
+                os.replace(aside_env, ENV_PATH)
+            try:
+                systemctl("restart", SERVICE)
+                wait_health(30)
+            except Exception:
+                pass
+            raise ConfigError("n8n did not pass the health check after the restore; previous data and env were restored.")
+        shutil.rmtree(aside_dir, ignore_errors=True)
+        try:
+            if os.path.isfile(aside_env):
+                os.unlink(aside_env)
+        except OSError:
+            pass
+        return {
+            "ok": True,
+            "restored": backup_id,
+            "env_restored": True,
+            "restarted": True,
+            "message": "Restored the n8n data folder and /etc/n8n/n8n.env from the backup.",
+        }
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        lock_release(lock)
+
+
+def install_dir():
+    try:
+        with open(INSTALL_DIR_FILE, "r", encoding="utf-8") as fh:
+            path = fh.read().strip()
+    except OSError:
+        raise ConfigError("The NCC install directory is not recorded in /etc/ncc/install-dir.")
+    if not path or not os.path.isabs(path) or "\n" in path:
+        raise ConfigError("The recorded NCC install directory is not valid.")
+    return path
+
+
+def start_update(version):
+    if not valid_update_version(version):
+        raise ConfigError("Version must be an exact version such as 2.50.15.")
+    base = install_dir()
+    script = os.path.join(base, "deploy", "n8n", "update-n8n.sh")
+    if not os.path.isfile(script):
+        raise ConfigError("The n8n update script is missing.")
+    systemd_run = shutil.which("systemd-run") or "/usr/bin/systemd-run"
+    unit = "ncc-n8n-update-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    try:
+        res = subprocess.run(
+            [systemd_run, "--unit=" + unit, "--collect", "/usr/bin/env", "bash", script, version],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ConfigError("Could not start the n8n update job.")
+    if res.returncode != 0:
+        detail = ((res.stderr or res.stdout or "").strip().splitlines() or [""])[-1][:300]
+        raise ConfigError("Could not start the n8n update job." + ((" " + detail) if detail else ""))
+    return {"ok": True, "unit": unit, "version": version, "message": f"Update to {version} started in the background."}
+
+
+def do_update(payload):
+    return start_update(payload.get("version", ""))
+
+
+def do_rollback(payload):
+    try:
+        with open(PREVIOUS_VERSION_PATH, "r", encoding="utf-8") as fh:
+            previous = fh.read().strip()
+    except OSError:
+        raise ConfigError("No previous n8n version is recorded.")
+    if not valid_update_version(previous):
+        raise ConfigError("The recorded previous n8n version is not valid.")
+    return start_update(previous)
+
+
+def do_timer(payload):
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ConfigError("enabled must be true or false.")
+    args = ["enable", "--now", "ncc-n8n-update.timer"] if enabled else ["disable", "--now", "ncc-n8n-update.timer"]
+    try:
+        res = systemctl(*args)
+    except Exception:
+        raise ConfigError("Could not change the automatic n8n update timer.")
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip().splitlines()
+        raise ConfigError("Could not change the automatic n8n update timer." + ((" " + detail[-1][:200]) if detail else ""))
+    return {"ok": True, "enabled": enabled}
+
+
+def do_logs(payload):
+    lines = payload.get("lines", 200)
+    if isinstance(lines, bool):
+        raise ConfigError("lines must be a number.")
+    try:
+        lines = int(lines)
+    except (TypeError, ValueError):
+        raise ConfigError("lines must be a number.")
+    lines = max(1, min(500, lines))
+    cmd = [shutil.which("journalctl") or "/usr/bin/journalctl", "-u", SERVICE, "-n", str(lines), "--no-pager", "-o", "short-iso"]
+    since = payload.get("since", "")
+    if since:
+        if not isinstance(since, str) or not re.fullmatch(r"[0-9T:+\-. Z]{4,40}", since):
+            raise ConfigError("since is not a valid timestamp.")
+        cmd += ["--since", since]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        raise ConfigError("Could not read the n8n service logs.")
+    if res.returncode != 0:
+        raise ConfigError("Could not read the n8n service logs.")
+    out_lines = sanitize_log_lines((res.stdout or "").splitlines())
+    cursor = ""
+    for line in reversed(out_lines):
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4})", line)
+        if m:
+            cursor = m.group(1)
+            break
+    return {"ok": True, "lines": out_lines, "cursor": cursor}
+
+
+def do_backup_export(payload):
+    backup_id = payload.get("id", "")
+    if not valid_backup_id(backup_id):
+        raise ConfigError("Backup id is not valid.")
+    archive, _ = backup_paths(backup_id)
+    if not os.path.isfile(archive):
+        raise ConfigError("Backup not found.")
+    os.makedirs(EXPORT_DIR, mode=0o750, exist_ok=True)
+    try:
+        web_gid = grp.getgrnam(os.environ.get("NCC_N8N_WEB_GROUP", "www-data")).gr_gid
+    except KeyError:
+        web_gid = 0
+    try:
+        os.chown(EXPORT_DIR, 0, web_gid)
+        os.chmod(EXPORT_DIR, 0o750)
+    except OSError:
+        pass
+    now = time.time()
+    try:
+        for name in os.listdir(EXPORT_DIR):
+            path = os.path.join(EXPORT_DIR, name)
+            try:
+                if os.path.isfile(path) and now - os.stat(path).st_mtime > 600:
+                    os.unlink(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    token = secrets.token_hex(16)
+    dest = os.path.join(EXPORT_DIR, token + ".tar.gz")
+    tmp = dest + ".tmp"
+    shutil.copyfile(archive, tmp)
+    os.chmod(tmp, 0o640)
+    try:
+        os.chown(tmp, 0, web_gid)
+    except OSError:
+        pass
+    os.replace(tmp, dest)
+    return {
+        "ok": True,
+        "token": token,
+        "filename": "ncc-n8n-backup-" + backup_id + ".tar.gz",
+    }
+
+
+def do_export_cleanup(payload):
+    token = payload.get("token", "")
+    if not isinstance(token, str) or not EXPORT_TOKEN_RE.fullmatch(token):
+        raise ConfigError("Export token is not valid.")
+    path = os.path.join(EXPORT_DIR, token + ".tar.gz")
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return {"ok": True}
+
+
+def selftest_checks():
+    checks = []
+
+    def check(name, fn):
+        fn()
+        checks.append({"name": name, "ok": True})
+
+    def expect_error(fn):
+        try:
+            fn()
+        except ConfigError:
+            return
+        raise AssertionError("expected ConfigError")
+
+    check("catalog_load", lambda: load_catalog() or (_ for _ in ()).throw(AssertionError("empty catalog")))
+    check("catalog_hash_length", lambda: len(catalog_hash()) == 64 or (_ for _ in ()).throw(AssertionError("bad hash")))
+    check("validate_bool", lambda: validate_value(load_catalog()["EXECUTIONS_DATA_PRUNE"], "1") == "true" or (_ for _ in ()).throw(AssertionError("bool")))
+    check("validate_enum", lambda: validate_value(load_catalog()["N8N_LOG_LEVEL"], "WARN") == "warn" or (_ for _ in ()).throw(AssertionError("enum")))
+    check("validate_locked_rejected", lambda: expect_error(lambda: validate_settings({"N8N_ENCRYPTION_KEY": "x"})))
+
+    def check_environ():
+        got = parse_environ("A=1\x00B=x=y\x00EMPTY=\x00NOEQUALS")
+        want = {"A": "1", "B": "x=y", "EMPTY": ""}
+        if got != want:
+            raise AssertionError("parse_environ mismatch")
+
+    def check_mask():
+        rows = [
+            {"key": "N8N_SMTP_PASS", "old": "a", "new": "b", "secret": False},
+            {"key": "N8N_LOG_LEVEL", "old": "info", "new": "debug", "secret": False},
+        ]
+        masked = mask_changes(rows)
+        if masked[0]["old"] != "***" or masked[0]["new"] != "***":
+            raise AssertionError("secret not masked")
+        if masked[1]["new"] != "debug":
+            raise AssertionError("plain value changed")
+
+    def check_verify():
+        expect_error(lambda: verify_effective({"N8N_LOG_LEVEL": "debug"}, {"N8N_LOG_LEVEL": "info"}))
+        verify_effective({"N8N_LOG_LEVEL": "debug"}, {"N8N_LOG_LEVEL": "debug"})
+
+    def check_custom():
+        if validate_custom_key("N8N_FOO_BAR") != "N8N_FOO_BAR":
+            raise AssertionError("valid custom key rejected")
+        if validate_custom_key("TZ") != "TZ":
+            raise AssertionError("TZ rejected")
+        expect_error(lambda: validate_custom_key("NODE_OPTIONS"))
+        expect_error(lambda: validate_custom_key("N8N_FOO_FILE"))
+        expect_error(lambda: validate_custom_key("N8N_ENCRYPTION_KEY"))
+        expect_error(lambda: validate_custom_value("a\nb"))
+
+    def check_packages():
+        good = validate_packages([{
+            "name": "n8n-nodes-demo", "version": "1.2.3",
+            "checksum": "sha512-" + "A" * 86,
+        }])
+        if packages_json(good) != '[{"name":"n8n-nodes-demo","version":"1.2.3","checksum":"sha512-' + "A" * 86 + '"}]':
+            raise AssertionError("packages json mismatch")
+        expect_error(lambda: validate_packages([{"name": "evil", "version": "1.0.0", "checksum": "sha512-" + "A" * 86}]))
+        expect_error(lambda: validate_packages([{"name": "n8n-nodes-demo", "version": "^1.0.0", "checksum": "sha512-" + "A" * 86}]))
+        tmp = tempfile.mkdtemp(prefix="ncc-n8n-pkgs-")
+        try:
+            os.makedirs(os.path.join(tmp, "@acme", "n8n-nodes-x"))
+            with open(os.path.join(tmp, "@acme", "n8n-nodes-x", "package.json"), "w", encoding="utf-8") as fh:
+                json.dump({"name": "@acme/n8n-nodes-x", "version": "2.0.0"}, fh)
+            os.makedirs(os.path.join(tmp, "n8n-nodes-y"))
+            with open(os.path.join(tmp, "n8n-nodes-y", "package.json"), "w", encoding="utf-8") as fh:
+                json.dump({"name": "n8n-nodes-y", "version": "3.0.0"}, fh)
+            got = packages_installed_from_dir(tmp)
+            want = [
+                {"name": "@acme/n8n-nodes-x", "version": "2.0.0"},
+                {"name": "n8n-nodes-y", "version": "3.0.0"},
+            ]
+            if got != want:
+                raise AssertionError(f"installed dir scan mismatch: {got}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    check("parse_environ", check_environ)
+    check("mask_changes", check_mask)
+    check("verify_effective_mismatch", check_verify)
+    check("custom_key_rules", check_custom)
+    def check_maintenance():
+        if not valid_backup_id("20261220T101500Z-a1b2c3"):
+            raise AssertionError("valid backup id rejected")
+        for bad in ("../etc/passwd", "2026/12/20", "", "a" + "b" * 80):
+            if valid_backup_id(bad):
+                raise AssertionError(f"bad backup id accepted: {bad}")
+        if not valid_update_version("2.50.15"):
+            raise AssertionError("valid version rejected")
+        for bad in ("latest", "^2.50.0", "2.50.15;id", ""):
+            if valid_update_version(bad):
+                raise AssertionError(f"bad version accepted: {bad}")
+        got = sanitize_log_lines(["\x1b[31mred\x1b[0m", "ok\x00"])
+        if got != ["red", "ok"]:
+            raise AssertionError(f"log sanitize mismatch: {got}")
+
+    check("package_rules", check_packages)
+    check("maintenance_rules", check_maintenance)
+    return checks
+
+
+def parse_environ(blob):
+    if isinstance(blob, bytes):
+        blob = blob.decode("utf-8", "replace")
+    out = {}
+    for entry in blob.split("\0"):
+        if "=" not in entry:
+            continue
+        key, value = entry.split("=", 1)
+        if key:
+            out[key] = value
+    return out
+
+
+def is_secret_key(key):
+    if key in _ACTIVE_SECRET_KEYS:
+        return True
+    entry = load_catalog().get(key)
+    if entry and entry.get("secret") is True:
+        return True
+    if load_custom_meta().get(key, {}).get("secret"):
+        return True
+    return key.endswith(("_PASS", "_TOKEN", "_KEY", "_SECRET"))
+
+
+def mask_changes(changes):
+    out = []
+    for row in changes:
+        item = dict(row)
+        secret = bool(is_secret_key(str(item.get("key", ""))) or item.get("secret"))
+        item["secret"] = secret
+        if secret:
+            item["old"] = "***"
+            item["new"] = "***"
+        out.append(item)
+    return out
+
+
+def verify_effective(expected, actual):
+    for key in sorted(expected):
+        want = expected[key]
+        if want is None:
+            if key in actual and actual[key] != "":
+                raise ConfigError(f"n8n did not drop {key}.")
+        elif actual.get(key) != want:
+            raise ConfigError(f"n8n did not apply {key}.")
+
+
+def lock_acquire():
+    fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def lock_release(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def restart_guard():
+    try:
+        with open(LAST_RESTART_PATH, "r", encoding="utf-8") as fh:
+            last = float(fh.read().strip())
+    except (OSError, ValueError):
+        return
+    if time.time() - last < RESTART_COOLDOWN:
+        raise ConfigError("n8n was restarted less than 10 seconds ago. Try again shortly.")
+
+
+def mark_restart():
+    try:
+        with open(LAST_RESTART_PATH, "w", encoding="utf-8") as fh:
+            fh.write(str(time.time()))
+        os.chmod(LAST_RESTART_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def save_snapshot(action_name, changes):
+    try:
+        os.makedirs(HISTORY_DIR, mode=0o700, exist_ok=True)
+        os.chmod(HISTORY_DIR, 0o700)
+        name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + os.urandom(4).hex() + ".json"
+        path = os.path.join(HISTORY_DIR, name)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"ts": int(time.time()), "action": action_name, "changes": mask_changes(changes)}, fh)
+        files = sorted(f for f in os.listdir(HISTORY_DIR) if f.endswith(".json"))
+        for old in files[:-HISTORY_KEEP]:
+            try:
+                os.unlink(os.path.join(HISTORY_DIR, old))
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def main_pid():
+    try:
+        res = systemctl("show", "-p", "MainPID", "--value", SERVICE)
+    except Exception:
+        return 0
+    try:
+        return int((res.stdout or "").strip())
+    except ValueError:
+        return 0
+
+
+def read_effective_environ():
+    pid = main_pid()
+    if pid <= 0:
+        raise ConfigError("n8n is not running after the restart.")
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as fh:
+            return parse_environ(fh.read())
+    except OSError:
+        raise ConfigError("Could not read the n8n process environment.")
 
 
 def clean_text(value, field, max_len, allow_empty=True):
@@ -134,10 +1214,16 @@ def write_env(updates, old_text):
         "GENERIC_TIMEZONE", "N8N_LOG_LEVEL", "EXECUTIONS_DATA_PRUNE",
         "EXECUTIONS_DATA_MAX_AGE", "EXECUTIONS_DATA_SAVE_ON_SUCCESS",
         "EXECUTIONS_DATA_SAVE_ON_ERROR", "N8N_PAYLOAD_SIZE_MAX",
+        "N8N_COMMUNITY_PACKAGES_ENABLED", "N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV",
+        "N8N_COMMUNITY_PACKAGES",
     ]
     for key in order:
         if key in updates and key not in seen and updates[key] is not None:
             out.append(f"{key}={format_value(updates[key])}")
+            seen.add(key)
+    for key, value in updates.items():
+        if key not in seen and value is not None:
+            out.append(f"{key}={format_value(value)}")
     return "\n".join(out) + "\n"
 
 
@@ -176,6 +1262,13 @@ def service_active():
         return False
 
 
+def update_timer_enabled():
+    try:
+        return systemctl("is-enabled", "ncc-n8n-update.timer").stdout.strip() == "enabled"
+    except Exception:
+        return False
+
+
 def wait_health(timeout=45):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -189,10 +1282,11 @@ def wait_health(timeout=45):
     return False
 
 
-def restart_with_rollback(new_text, old_text):
-    if new_text == old_text:
-        return True, False
-    write_atomic(new_text)
+def restart_with_rollback(new_text, old_text, expected=None, health_timeout=45, force_restart=False):
+    if new_text == old_text and not force_restart:
+        return True, False, {}
+    if new_text != old_text:
+        write_atomic(new_text)
     try:
         res = systemctl("restart", SERVICE)
     except Exception as exc:
@@ -200,17 +1294,33 @@ def restart_with_rollback(new_text, old_text):
         err = str(exc)
     else:
         err = (res.stderr or res.stdout or "").strip()
-    if res is None or res.returncode != 0 or not wait_health():
+    mark_restart()
+    if res is None or res.returncode != 0 or not wait_health(health_timeout):
         try:
             write_atomic(old_text)
             systemctl("restart", SERVICE)
+            mark_restart()
             wait_health(20)
         except Exception:
             pass
         if err:
             print(f"n8n restart error: {err}", file=sys.stderr)
         raise ConfigError("n8n did not pass the health check; previous settings restored.")
-    return True, True
+    actual = {}
+    if expected is not None:
+        try:
+            actual = read_effective_environ()
+            verify_effective(expected, actual)
+        except ConfigError as exc:
+            try:
+                write_atomic(old_text)
+                systemctl("restart", SERVICE)
+                mark_restart()
+                wait_health(20)
+            except Exception:
+                pass
+            raise ConfigError(f"{exc} Previous settings restored.")
+    return True, True, actual
 
 
 def version():
@@ -228,12 +1338,10 @@ def parse_sender(sender):
 
 def status_payload(values):
     settings = {}
-    for key in (
-        "GENERIC_TIMEZONE", "N8N_LOG_LEVEL", "EXECUTIONS_DATA_PRUNE",
-        "EXECUTIONS_DATA_MAX_AGE", "EXECUTIONS_DATA_SAVE_ON_SUCCESS",
-        "EXECUTIONS_DATA_SAVE_ON_ERROR", "N8N_PAYLOAD_SIZE_MAX",
-    ):
-        settings[key] = values.get(key, "")
+    for key, entry in load_catalog().items():
+        if entry.get("tier") == "locked":
+            continue
+        settings[key] = values.get(key, str(entry.get("default", "")))
     from_email, from_name = parse_sender(values.get("N8N_SMTP_SENDER", ""))
     ssl_on = values.get("N8N_SMTP_SSL", "false").lower() == "true"
     starttls_on = values.get("N8N_SMTP_STARTTLS", "false").lower() == "true"
@@ -246,6 +1354,24 @@ def status_payload(values):
     host = values.get("N8N_SMTP_HOST", "")
     editor = values.get("N8N_EDITOR_BASE_URL", "")
     redirect = (editor.rstrip("/") + "/rest/oauth2-credential/callback") if editor else ""
+    meta = load_custom_meta()
+    custom_list = []
+    for key, info in meta.items():
+        secret = bool(info.get("secret")) or key.endswith(("_PASS", "_TOKEN", "_KEY", "_SECRET"))
+        present = key in values
+        custom_list.append({
+            "key": key,
+            "secret": secret,
+            "present": present,
+            "value": "" if (secret or not present) else values[key],
+        })
+    known = set(load_catalog().keys()) | INTERNAL_ENV_KEYS
+    unmanaged = sorted(k for k in values if k not in known and k not in meta)
+    try:
+        with open(PREVIOUS_VERSION_PATH, "r", encoding="utf-8") as fh:
+            previous_version = fh.read().strip()
+    except OSError:
+        previous_version = ""
     return {
         "ok": True,
         "installed": True,
@@ -255,6 +1381,12 @@ def status_payload(values):
         "webhook_url": values.get("N8N_WEBHOOK_URL", "").rstrip("/"),
         "oauth_redirect_url": redirect,
         "settings": settings,
+        "custom": custom_list,
+        "unmanaged": unmanaged,
+        "packages_enabled": values.get("N8N_COMMUNITY_PACKAGES_ENABLED", "false").lower() == "true",
+        "packages_managed": values.get("N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV", "").lower() == "true",
+        "update_timer": update_timer_enabled(),
+        "previous_version": previous_version,
         "smtp": {
             "configured": bool(host),
             "host": host,
@@ -266,52 +1398,6 @@ def status_payload(values):
             "from_name": from_name,
         },
     }
-
-
-def validate_settings(raw):
-    if not isinstance(raw, dict):
-        raise ConfigError("settings must be an object.")
-    out = {}
-    if "GENERIC_TIMEZONE" in raw:
-        tz = clean_text(raw["GENERIC_TIMEZONE"], "Time zone", 64, allow_empty=False)
-        if not TZ_RE.match(tz):
-            raise ConfigError("Time zone is not valid.")
-        try:
-            ZoneInfo(tz)
-        except Exception:
-            raise ConfigError("Time zone is not valid (use an IANA name such as UTC or America/Chicago).")
-        out["GENERIC_TIMEZONE"] = tz
-    if "N8N_LOG_LEVEL" in raw:
-        v = clean_text(raw["N8N_LOG_LEVEL"], "Log level", 16, allow_empty=False).lower()
-        if v not in LOG_LEVELS:
-            raise ConfigError("Log level must be error, warn, info or debug.")
-        out["N8N_LOG_LEVEL"] = v
-    if "EXECUTIONS_DATA_PRUNE" in raw:
-        v = clean_text(raw["EXECUTIONS_DATA_PRUNE"], "Prune executions", 8, allow_empty=False).lower()
-        if v not in BOOLS:
-            raise ConfigError("Prune executions must be true or false.")
-        out["EXECUTIONS_DATA_PRUNE"] = v
-    if "EXECUTIONS_DATA_MAX_AGE" in raw:
-        v = int(raw["EXECUTIONS_DATA_MAX_AGE"])
-        if v < 1 or v > 8760:
-            raise ConfigError("Execution max age must be between 1 and 8760 hours.")
-        out["EXECUTIONS_DATA_MAX_AGE"] = str(v)
-    if "EXECUTIONS_DATA_SAVE_ON_SUCCESS" in raw:
-        v = clean_text(raw["EXECUTIONS_DATA_SAVE_ON_SUCCESS"], "Save on success", 8, allow_empty=False).lower()
-        if v not in SAVE_MODES:
-            raise ConfigError("Save on success must be none or all.")
-        out["EXECUTIONS_DATA_SAVE_ON_SUCCESS"] = v
-    if "EXECUTIONS_DATA_SAVE_ON_ERROR" in raw:
-        v = clean_text(raw["EXECUTIONS_DATA_SAVE_ON_ERROR"], "Save on error", 8, allow_empty=False).lower()
-        if v not in SAVE_MODES:
-            raise ConfigError("Save on error must be none or all.")
-        out["EXECUTIONS_DATA_SAVE_ON_ERROR"] = v
-    if "N8N_PAYLOAD_SIZE_MAX" in raw:
-        v = int(raw["N8N_PAYLOAD_SIZE_MAX"])
-        if v < 1 or v > 64:
-            raise ConfigError("Payload size limit must be between 1 and 64 MB.")
-        out["N8N_PAYLOAD_SIZE_MAX"] = str(v)
-    return out
 
 
 def validate_smtp(raw, existing):
@@ -357,10 +1443,20 @@ def validate_smtp(raw, existing):
 
 
 def do_apply(payload):
+    lock = lock_acquire()
+    try:
+        return _do_apply(payload)
+    finally:
+        lock_release(lock)
+
+
+def _do_apply(payload):
     values = read_env()
     with open(ENV_PATH, "r", encoding="utf-8") as fh:
         old_text = fh.read()
     updates = {}
+    custom_updates = {}
+    requested_secret = set()
     if payload.get("clear_smtp") is True:
         for key in (
             "N8N_EMAIL_MODE", "N8N_SMTP_HOST", "N8N_SMTP_PORT", "N8N_SMTP_SSL",
@@ -368,13 +1464,63 @@ def do_apply(payload):
         ):
             updates[key] = None
     if "settings" in payload:
-        updates.update(validate_settings(payload["settings"]))
+        updates.update(validate_settings(payload["settings"], "dangerous"))
     if "smtp" in payload and payload.get("clear_smtp") is not True:
         updates.update(validate_smtp(payload["smtp"], values))
+    if "custom" in payload:
+        raw_custom = payload["custom"]
+        if not isinstance(raw_custom, dict):
+            raise ConfigError("custom must be an object.")
+        for raw_key, raw_value in raw_custom.items():
+            key = validate_custom_key(raw_key)
+            if raw_value is None:
+                updates[key] = None
+                custom_updates[key] = None
+            else:
+                value = validate_custom_value(raw_value)
+                updates[key] = value
+                custom_updates[key] = value
+    if "secret_keys" in payload:
+        raw_secret = payload["secret_keys"]
+        if not isinstance(raw_secret, list):
+            raise ConfigError("secret_keys must be a list.")
+        for raw_key in raw_secret:
+            requested_secret.add(validate_custom_key(raw_key))
+    for key in requested_secret:
+        _ACTIVE_SECRET_KEYS.add(key)
+    packages_update = None
+    if "packages" in payload:
+        packages_update = validate_packages(payload["packages"])
+        currently_managed = values.get("N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV", "").lower() == "true"
+        if not currently_managed:
+            allowed_names = {p["name"] for p in packages_update}
+            installed = packages_installed(values)
+            blockers = sorted({p["name"] for p in installed if p["name"] not in allowed_names})
+            if blockers:
+                raise PackageBlockers(blockers)
+        updates["N8N_COMMUNITY_PACKAGES_ENABLED"] = "true"
+        updates["N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV"] = "true"
+        updates["N8N_COMMUNITY_PACKAGES"] = packages_json(packages_update)
     if not updates:
         raise ConfigError("No settings were provided.")
+    changes = []
+    expected = {}
+    for key, new_value in updates.items():
+        old_value = values.get(key, "")
+        new_text_value = "" if new_value is None else new_value
+        if old_value != new_text_value:
+            changes.append({
+                "key": key,
+                "old": old_value,
+                "new": new_text_value,
+                "secret": is_secret_key(key),
+            })
+            expected[key] = new_value
     new_text = write_env(updates, old_text)
     changed = new_text != old_text
+    if changed:
+        restart_guard()
+        save_snapshot("apply", changes)
     backup = ""
     if changed:
         backup = ENV_PATH + ".ncc-backup"
@@ -384,16 +1530,51 @@ def do_apply(payload):
             os.chmod(backup, 0o600)
         except OSError:
             backup = ""
+    force_restart = packages_update is not None
     try:
-        _, restarted = restart_with_rollback(new_text, old_text)
+        _, restarted, actual = restart_with_rollback(
+            new_text,
+            old_text,
+            expected if (changed or force_restart) else None,
+            health_timeout=300 if force_restart else 45,
+            force_restart=force_restart,
+        )
     finally:
         if backup:
             try:
                 os.unlink(backup)
             except OSError:
                 pass
+    packages_status = None
+    if packages_update is not None:
+        packages_status = packages_verify(packages_update, read_env())
+    if custom_updates:
+        meta = load_custom_meta()
+        for key, value in custom_updates.items():
+            if value is None:
+                meta.pop(key, None)
+            else:
+                secret = (
+                    key in requested_secret
+                    or meta.get(key, {}).get("secret") is True
+                    or key.endswith(("_PASS", "_TOKEN", "_KEY", "_SECRET"))
+                )
+                meta[key] = {"secret": bool(secret)}
+        try:
+            save_custom_meta(meta)
+        except OSError:
+            pass
     result = status_payload(read_env())
     result["restarted"] = restarted
+    result["changed"] = mask_changes(changes)
+    result["verified"] = True
+    effective = {}
+    for key in expected:
+        value = actual.get(key, "")
+        effective[key] = "***" if is_secret_key(key) else value
+    result["effective"] = effective
+    if packages_status is not None:
+        result["packages_status"] = packages_status
     return result
 
 
@@ -451,9 +1632,14 @@ def do_test_email(payload):
 
 
 def main():
-    if os.geteuid() != 0:
-        print(json.dumps(fail("This helper must run as root.")))
-        return 1
+    args = sys.argv[1:]
+    if args == ["--selftest"]:
+        try:
+            checks = selftest_checks()
+            print(json.dumps({"ok": True, "checks": checks}))
+        except Exception as exc:
+            print(json.dumps(fail(f"Selftest failed: {exc}")))
+        return 0
     raw = sys.stdin.read(MAX_INPUT + 1)
     if len(raw) > MAX_INPUT:
         print(json.dumps(fail("Request is too large.")))
@@ -467,15 +1653,54 @@ def main():
         print(json.dumps(fail("Request must be a JSON object.")))
         return 0
     action = payload.get("action", "")
+    if action not in UNPRIVILEGED_ACTIONS and os.geteuid() != 0:
+        print(json.dumps(fail("This helper must run as root.")))
+        return 1
     try:
-        if action == "status":
+        if action == "catalog_hash":
+            print(json.dumps({"ok": True, "sha256": catalog_hash()}))
+        elif action == "validate":
+            min_tier = payload.get("min_tier", "safe")
+            if not isinstance(min_tier, str):
+                raise ConfigError("Unknown minimum tier.")
+            normalized = validate_settings(payload.get("settings", {}), min_tier)
+            print(json.dumps({"ok": True, "normalized": normalized}))
+        elif action == "status":
             print(json.dumps(status_payload(read_env())))
         elif action == "apply":
             print(json.dumps(do_apply(payload)))
         elif action == "test_email":
             print(json.dumps(do_test_email(payload)))
+        elif action == "packages_installed":
+            try:
+                pkg_values = read_env()
+            except ConfigError:
+                pkg_values = {}
+            print(json.dumps({"ok": True, "packages": packages_installed(pkg_values)}))
+        elif action == "backup_list":
+            print(json.dumps(do_backup_list(payload)))
+        elif action == "backup_create":
+            print(json.dumps(do_backup_create(payload)))
+        elif action == "backup_restore":
+            print(json.dumps(do_backup_restore(payload)))
+        elif action == "backup_export":
+            print(json.dumps(do_backup_export(payload)))
+        elif action == "export_cleanup":
+            print(json.dumps(do_export_cleanup(payload)))
+        elif action == "update":
+            print(json.dumps(do_update(payload)))
+        elif action == "rollback":
+            print(json.dumps(do_rollback(payload)))
+        elif action == "timer":
+            print(json.dumps(do_timer(payload)))
+        elif action == "logs":
+            print(json.dumps(do_logs(payload)))
         else:
             print(json.dumps(fail("Unknown action.")))
+    except PackageBlockers as exc:
+        out = fail(str(exc))
+        out["blockers"] = exc.blockers
+        print(json.dumps(out))
     except ConfigError as exc:
         print(json.dumps(fail(str(exc))))
     except (OSError, ValueError) as exc:
