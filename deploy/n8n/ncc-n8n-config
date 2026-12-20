@@ -20,10 +20,13 @@ import json
 import os
 import re
 import shutil
+import pwd
+import secrets
 import smtplib
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -58,6 +61,19 @@ INTERNAL_ENV_KEYS = {
     "N8N_COMMUNITY_PACKAGES", "N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV",
 }
 _ACTIVE_SECRET_KEYS = set()
+BACKUP_ROOT = os.environ.get("NCC_N8N_BACKUP_ROOT") or "/var/backups/ncc-n8n"
+MANUAL_BACKUP_DIR = os.path.join(BACKUP_ROOT, "manual")
+EXPORT_DIR = os.environ.get("NCC_N8N_EXPORT_DIR") or "/run/ncc-n8n-export"
+INSTALL_DIR_FILE = os.environ.get("NCC_N8N_INSTALL_DIR_FILE") or "/etc/ncc/install-dir"
+PREVIOUS_VERSION_PATH = "/var/lib/n8n/.ncc-n8n-previous-version"
+N8N_DATA_DIR = "/var/lib/n8n/.n8n"
+N8N_HOME_DIR = "/var/lib/n8n"
+BACKUP_ID_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6,12}$")
+UPDATE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+MAX_MANUAL_BACKUPS = 10
+EXPORT_TOKEN_RE = re.compile(r"^[a-f0-9]{32}$")
 TIER_RANK = {"safe": 0, "advanced": 1, "dangerous": 2, "locked": 99}
 UNPRIVILEGED_ACTIONS = {"catalog_hash", "validate", "packages_installed"}
 ENCRYPTIONS = {"ssl", "starttls", "none"}
@@ -423,6 +439,478 @@ def packages_verify(desired, values, timeout=60):
         time.sleep(1)
 
 
+def valid_backup_id(backup_id):
+    return isinstance(backup_id, str) and bool(BACKUP_ID_RE.fullmatch(backup_id))
+
+
+def valid_update_version(ver):
+    return isinstance(ver, str) and len(ver) <= 64 and bool(UPDATE_VERSION_RE.fullmatch(ver))
+
+
+def sanitize_log_lines(lines):
+    out = []
+    for line in lines:
+        text = ANSI_RE.sub("", str(line))
+        text = CONTROL_RE.sub("", text)
+        out.append(text[:2000].rstrip("\r\n"))
+    return out
+
+
+def backup_paths(backup_id):
+    if not valid_backup_id(backup_id):
+        raise ConfigError("Backup id is not valid.")
+    base = os.path.join(MANUAL_BACKUP_DIR, backup_id)
+    return base + ".tar.gz", base + ".json"
+
+
+def backup_manifest(backup_id):
+    _, manifest_path = backup_paths(backup_id)
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def backup_entry(backup_id):
+    archive, _ = backup_paths(backup_id)
+    try:
+        st = os.stat(archive)
+    except OSError:
+        return None
+    manifest = backup_manifest(backup_id)
+    return {
+        "id": backup_id,
+        "size": st.st_size,
+        "created_at": int(manifest.get("ts") or st.st_mtime),
+        "kind": "manual",
+        "sha256": str(manifest.get("sha256") or ""),
+    }
+
+
+def do_backup_list(payload):
+    entries = []
+    if os.path.isdir(MANUAL_BACKUP_DIR):
+        try:
+            names = os.listdir(MANUAL_BACKUP_DIR)
+        except OSError:
+            names = []
+        for name in names:
+            if not name.endswith(".tar.gz"):
+                continue
+            backup_id = name[:-len(".tar.gz")]
+            if not valid_backup_id(backup_id):
+                continue
+            entry = backup_entry(backup_id)
+            if entry:
+                entries.append(entry)
+    entries.sort(key=lambda e: (e["created_at"], e["id"]), reverse=True)
+    return {"ok": True, "backups": entries}
+
+
+def trim_manual_backups():
+    listing = do_backup_list({}).get("backups", [])
+    for old in listing[MAX_MANUAL_BACKUPS:]:
+        archive, manifest = backup_paths(old["id"])
+        for path in (archive, manifest):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+def archive_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def do_backup_create(payload):
+    lock = lock_acquire()
+    try:
+        os.makedirs(MANUAL_BACKUP_DIR, mode=0o700, exist_ok=True)
+        os.chmod(MANUAL_BACKUP_DIR, 0o700)
+        backup_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + os.urandom(3).hex()
+        archive, manifest_path = backup_paths(backup_id)
+        tmp = os.path.join(MANUAL_BACKUP_DIR, "." + backup_id + ".tmp")
+        res = systemctl("stop", SERVICE)
+        if res.returncode != 0:
+            raise ConfigError("Could not stop n8n for the backup.")
+        created = False
+        try:
+            with tarfile.open(tmp, "w:gz") as tar:
+                if not os.path.isdir(N8N_DATA_DIR):
+                    raise ConfigError("The n8n data directory is missing.")
+                tar.add(N8N_DATA_DIR, arcname=".n8n")
+                tar.add(ENV_PATH, arcname="n8n.env")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, archive)
+            os.chmod(archive, 0o600)
+            sha = archive_sha256(archive)
+            manifest = {
+                "id": backup_id,
+                "ts": int(time.time()),
+                "kind": "manual",
+                "size": os.path.getsize(archive),
+                "sha256": sha,
+                "includes": [".n8n", "n8n.env"],
+            }
+            fd = os.open(manifest_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(manifest, fh)
+            created = True
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            try:
+                os.unlink(archive)
+                os.unlink(manifest_path)
+            except OSError:
+                pass
+            systemctl("start", SERVICE)
+            wait_health(30)
+            raise
+        started = systemctl("start", SERVICE)
+        if started.returncode != 0 or not wait_health(60):
+            for path in (archive, manifest_path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            try:
+                systemctl("restart", SERVICE)
+                wait_health(30)
+            except Exception:
+                pass
+            raise ConfigError("n8n did not pass the health check after the backup; the new backup was removed.")
+        trim_manual_backups()
+        entry = backup_entry(backup_id) or {"id": backup_id}
+        return {"ok": True, "backup": entry, "message": "Backup created."}
+    finally:
+        lock_release(lock)
+
+
+def stop_for_restore():
+    res = systemctl("stop", SERVICE)
+    if res.returncode != 0:
+        raise ConfigError("Could not stop n8n for the restore.")
+
+
+def safe_extract_backup(archive, dest):
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            members = []
+            symlinks = []
+            for m in tar.getmembers():
+                name = m.name
+                while name.startswith("./"):
+                    name = name[2:]
+                if name == "":
+                    continue
+                if name != "n8n.env" and name != ".n8n" and not name.startswith(".n8n/"):
+                    raise ConfigError("Backup archive contains an unexpected path.")
+                if name.startswith("/") or ".." in name.split("/"):
+                    raise ConfigError("Backup archive contains an unsafe path.")
+                if m.islnk() or m.isdev() or m.isfifo():
+                    raise ConfigError("Backup archive contains an unsupported entry type.")
+                if m.issym():
+                    link = m.linkname
+                    if not link or os.path.isabs(link):
+                        raise ConfigError("Backup archive contains an unsafe symlink.")
+                    normalized = os.path.normpath(os.path.join(os.path.dirname(name), link))
+                    if not normalized.startswith(".n8n/") and normalized != ".n8n":
+                        raise ConfigError("Backup archive contains an unsafe symlink.")
+                    symlinks.append((name, link))
+                m.name = name
+                members.append(m)
+            for m in members:
+                target = os.path.join(dest, m.name)
+                if m.isdir():
+                    os.makedirs(target, mode=0o700, exist_ok=True)
+                    os.chmod(target, (m.mode & 0o777) | 0o700)
+                elif m.isfile():
+                    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                    src = tar.extractfile(m)
+                    if src is None:
+                        continue
+                    with open(target, "wb") as fh:
+                        shutil.copyfileobj(src, fh)
+                    os.chmod(target, (m.mode & 0o777) | 0o600)
+            for name, link in symlinks:
+                target = os.path.join(dest, name)
+                os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                os.symlink(link, target)
+    except tarfile.TarError:
+        raise ConfigError("The backup archive could not be read.")
+
+
+def chown_tree(path, uid, gid):
+    os.chown(path, uid, gid)
+    for root, dirs, files in os.walk(path):
+        for name in dirs + files:
+            try:
+                os.lchown(os.path.join(root, name), uid, gid)
+            except OSError:
+                pass
+
+
+def do_backup_restore(payload):
+    backup_id = payload.get("id", "")
+    if not valid_backup_id(backup_id):
+        raise ConfigError("Backup id is not valid.")
+    archive, _ = backup_paths(backup_id)
+    if not os.path.isfile(archive):
+        raise ConfigError("Backup not found.")
+    try:
+        n8n_uid = pwd.getpwnam("n8n").pw_uid
+        n8n_gid = grp.getgrnam("n8n").gr_gid
+    except KeyError:
+        raise ConfigError("The n8n user or group does not exist.")
+    lock = lock_acquire()
+    tmp = ""
+    aside_dir = os.path.join(N8N_HOME_DIR, ".n8n.pre-restore-" + backup_id)
+    aside_env = ENV_PATH + ".pre-restore-" + backup_id
+    try:
+        stop_for_restore()
+        try:
+            tmp = tempfile.mkdtemp(prefix=".restore-", dir=N8N_HOME_DIR)
+            safe_extract_backup(archive, tmp)
+            extracted_data = os.path.join(tmp, ".n8n")
+            extracted_env = os.path.join(tmp, "n8n.env")
+            if not os.path.isdir(extracted_data) or not os.path.isfile(extracted_env):
+                raise ConfigError("The backup archive is incomplete.")
+        except Exception:
+            try:
+                systemctl("start", SERVICE)
+                wait_health(30)
+            except Exception:
+                pass
+            raise
+        moved = False
+        had_data = os.path.isdir(N8N_DATA_DIR)
+        had_env = os.path.isfile(ENV_PATH)
+        try:
+            if had_data:
+                os.replace(N8N_DATA_DIR, aside_dir)
+            if had_env:
+                os.replace(ENV_PATH, aside_env)
+            moved = True
+            os.replace(extracted_data, N8N_DATA_DIR)
+            os.replace(extracted_env, ENV_PATH)
+            chown_tree(N8N_DATA_DIR, n8n_uid, n8n_gid)
+            os.chown(ENV_PATH, 0, n8n_gid)
+            os.chmod(ENV_PATH, 0o640)
+        except Exception:
+            try:
+                if os.path.isdir(N8N_DATA_DIR) and moved:
+                    shutil.rmtree(N8N_DATA_DIR, ignore_errors=True)
+                if os.path.isfile(ENV_PATH) and moved:
+                    os.unlink(ENV_PATH)
+                if moved and os.path.isdir(aside_dir):
+                    os.replace(aside_dir, N8N_DATA_DIR)
+                if moved and os.path.isfile(aside_env):
+                    os.replace(aside_env, ENV_PATH)
+            except OSError:
+                pass
+            systemctl("start", SERVICE)
+            wait_health(30)
+            raise
+        started = systemctl("start", SERVICE)
+        if started.returncode != 0 or not wait_health(90):
+            shutil.rmtree(N8N_DATA_DIR, ignore_errors=True)
+            if os.path.isfile(ENV_PATH):
+                try:
+                    os.unlink(ENV_PATH)
+                except OSError:
+                    pass
+            if os.path.isdir(aside_dir):
+                os.replace(aside_dir, N8N_DATA_DIR)
+            if os.path.isfile(aside_env):
+                os.replace(aside_env, ENV_PATH)
+            try:
+                systemctl("restart", SERVICE)
+                wait_health(30)
+            except Exception:
+                pass
+            raise ConfigError("n8n did not pass the health check after the restore; previous data and env were restored.")
+        shutil.rmtree(aside_dir, ignore_errors=True)
+        try:
+            if os.path.isfile(aside_env):
+                os.unlink(aside_env)
+        except OSError:
+            pass
+        return {
+            "ok": True,
+            "restored": backup_id,
+            "env_restored": True,
+            "restarted": True,
+            "message": "Restored the n8n data folder and /etc/n8n/n8n.env from the backup.",
+        }
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        lock_release(lock)
+
+
+def install_dir():
+    try:
+        with open(INSTALL_DIR_FILE, "r", encoding="utf-8") as fh:
+            path = fh.read().strip()
+    except OSError:
+        raise ConfigError("The NCC install directory is not recorded in /etc/ncc/install-dir.")
+    if not path or not os.path.isabs(path) or "\n" in path:
+        raise ConfigError("The recorded NCC install directory is not valid.")
+    return path
+
+
+def start_update(version):
+    if not valid_update_version(version):
+        raise ConfigError("Version must be an exact version such as 2.50.15.")
+    base = install_dir()
+    script = os.path.join(base, "deploy", "n8n", "update-n8n.sh")
+    if not os.path.isfile(script):
+        raise ConfigError("The n8n update script is missing.")
+    systemd_run = shutil.which("systemd-run") or "/usr/bin/systemd-run"
+    unit = "ncc-n8n-update-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    try:
+        res = subprocess.run(
+            [systemd_run, "--unit=" + unit, "--collect", "/usr/bin/env", "bash", script, version],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ConfigError("Could not start the n8n update job.")
+    if res.returncode != 0:
+        detail = ((res.stderr or res.stdout or "").strip().splitlines() or [""])[-1][:300]
+        raise ConfigError("Could not start the n8n update job." + ((" " + detail) if detail else ""))
+    return {"ok": True, "unit": unit, "version": version, "message": f"Update to {version} started in the background."}
+
+
+def do_update(payload):
+    return start_update(payload.get("version", ""))
+
+
+def do_rollback(payload):
+    try:
+        with open(PREVIOUS_VERSION_PATH, "r", encoding="utf-8") as fh:
+            previous = fh.read().strip()
+    except OSError:
+        raise ConfigError("No previous n8n version is recorded.")
+    if not valid_update_version(previous):
+        raise ConfigError("The recorded previous n8n version is not valid.")
+    return start_update(previous)
+
+
+def do_timer(payload):
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ConfigError("enabled must be true or false.")
+    args = ["enable", "--now", "ncc-n8n-update.timer"] if enabled else ["disable", "--now", "ncc-n8n-update.timer"]
+    try:
+        res = systemctl(*args)
+    except Exception:
+        raise ConfigError("Could not change the automatic n8n update timer.")
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip().splitlines()
+        raise ConfigError("Could not change the automatic n8n update timer." + ((" " + detail[-1][:200]) if detail else ""))
+    return {"ok": True, "enabled": enabled}
+
+
+def do_logs(payload):
+    lines = payload.get("lines", 200)
+    if isinstance(lines, bool):
+        raise ConfigError("lines must be a number.")
+    try:
+        lines = int(lines)
+    except (TypeError, ValueError):
+        raise ConfigError("lines must be a number.")
+    lines = max(1, min(500, lines))
+    cmd = [shutil.which("journalctl") or "/usr/bin/journalctl", "-u", SERVICE, "-n", str(lines), "--no-pager", "-o", "short-iso"]
+    since = payload.get("since", "")
+    if since:
+        if not isinstance(since, str) or not re.fullmatch(r"[0-9T:+\-. Z]{4,40}", since):
+            raise ConfigError("since is not a valid timestamp.")
+        cmd += ["--since", since]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        raise ConfigError("Could not read the n8n service logs.")
+    if res.returncode != 0:
+        raise ConfigError("Could not read the n8n service logs.")
+    out_lines = sanitize_log_lines((res.stdout or "").splitlines())
+    cursor = ""
+    for line in reversed(out_lines):
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4})", line)
+        if m:
+            cursor = m.group(1)
+            break
+    return {"ok": True, "lines": out_lines, "cursor": cursor}
+
+
+def do_backup_export(payload):
+    backup_id = payload.get("id", "")
+    if not valid_backup_id(backup_id):
+        raise ConfigError("Backup id is not valid.")
+    archive, _ = backup_paths(backup_id)
+    if not os.path.isfile(archive):
+        raise ConfigError("Backup not found.")
+    os.makedirs(EXPORT_DIR, mode=0o750, exist_ok=True)
+    try:
+        web_gid = grp.getgrnam(os.environ.get("NCC_N8N_WEB_GROUP", "www-data")).gr_gid
+    except KeyError:
+        web_gid = 0
+    try:
+        os.chown(EXPORT_DIR, 0, web_gid)
+        os.chmod(EXPORT_DIR, 0o750)
+    except OSError:
+        pass
+    now = time.time()
+    try:
+        for name in os.listdir(EXPORT_DIR):
+            path = os.path.join(EXPORT_DIR, name)
+            try:
+                if os.path.isfile(path) and now - os.stat(path).st_mtime > 600:
+                    os.unlink(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    token = secrets.token_hex(16)
+    dest = os.path.join(EXPORT_DIR, token + ".tar.gz")
+    tmp = dest + ".tmp"
+    shutil.copyfile(archive, tmp)
+    os.chmod(tmp, 0o640)
+    try:
+        os.chown(tmp, 0, web_gid)
+    except OSError:
+        pass
+    os.replace(tmp, dest)
+    return {
+        "ok": True,
+        "token": token,
+        "filename": "ncc-n8n-backup-" + backup_id + ".tar.gz",
+    }
+
+
+def do_export_cleanup(payload):
+    token = payload.get("token", "")
+    if not isinstance(token, str) or not EXPORT_TOKEN_RE.fullmatch(token):
+        raise ConfigError("Export token is not valid.")
+    path = os.path.join(EXPORT_DIR, token + ".tar.gz")
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    return {"ok": True}
+
+
 def selftest_checks():
     checks = []
 
@@ -505,7 +993,23 @@ def selftest_checks():
     check("mask_changes", check_mask)
     check("verify_effective_mismatch", check_verify)
     check("custom_key_rules", check_custom)
+    def check_maintenance():
+        if not valid_backup_id("20261220T101500Z-a1b2c3"):
+            raise AssertionError("valid backup id rejected")
+        for bad in ("../etc/passwd", "2026/12/20", "", "a" + "b" * 80):
+            if valid_backup_id(bad):
+                raise AssertionError(f"bad backup id accepted: {bad}")
+        if not valid_update_version("2.50.15"):
+            raise AssertionError("valid version rejected")
+        for bad in ("latest", "^2.50.0", "2.50.15;id", ""):
+            if valid_update_version(bad):
+                raise AssertionError(f"bad version accepted: {bad}")
+        got = sanitize_log_lines(["\x1b[31mred\x1b[0m", "ok\x00"])
+        if got != ["red", "ok"]:
+            raise AssertionError(f"log sanitize mismatch: {got}")
+
     check("package_rules", check_packages)
+    check("maintenance_rules", check_maintenance)
     return checks
 
 
@@ -758,6 +1262,13 @@ def service_active():
         return False
 
 
+def update_timer_enabled():
+    try:
+        return systemctl("is-enabled", "ncc-n8n-update.timer").stdout.strip() == "enabled"
+    except Exception:
+        return False
+
+
 def wait_health(timeout=45):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -856,6 +1367,11 @@ def status_payload(values):
         })
     known = set(load_catalog().keys()) | INTERNAL_ENV_KEYS
     unmanaged = sorted(k for k in values if k not in known and k not in meta)
+    try:
+        with open(PREVIOUS_VERSION_PATH, "r", encoding="utf-8") as fh:
+            previous_version = fh.read().strip()
+    except OSError:
+        previous_version = ""
     return {
         "ok": True,
         "installed": True,
@@ -869,6 +1385,8 @@ def status_payload(values):
         "unmanaged": unmanaged,
         "packages_enabled": values.get("N8N_COMMUNITY_PACKAGES_ENABLED", "false").lower() == "true",
         "packages_managed": values.get("N8N_COMMUNITY_PACKAGES_MANAGED_BY_ENV", "").lower() == "true",
+        "update_timer": update_timer_enabled(),
+        "previous_version": previous_version,
         "smtp": {
             "configured": bool(host),
             "host": host,
@@ -1159,6 +1677,24 @@ def main():
             except ConfigError:
                 pkg_values = {}
             print(json.dumps({"ok": True, "packages": packages_installed(pkg_values)}))
+        elif action == "backup_list":
+            print(json.dumps(do_backup_list(payload)))
+        elif action == "backup_create":
+            print(json.dumps(do_backup_create(payload)))
+        elif action == "backup_restore":
+            print(json.dumps(do_backup_restore(payload)))
+        elif action == "backup_export":
+            print(json.dumps(do_backup_export(payload)))
+        elif action == "export_cleanup":
+            print(json.dumps(do_export_cleanup(payload)))
+        elif action == "update":
+            print(json.dumps(do_update(payload)))
+        elif action == "rollback":
+            print(json.dumps(do_rollback(payload)))
+        elif action == "timer":
+            print(json.dumps(do_timer(payload)))
+        elif action == "logs":
+            print(json.dumps(do_logs(payload)))
         else:
             print(json.dumps(fail("Unknown action.")))
     except PackageBlockers as exc:

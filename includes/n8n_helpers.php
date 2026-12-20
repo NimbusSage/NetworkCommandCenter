@@ -453,3 +453,34 @@ function n8n_require_sudo(): void
         throw new NccSudoRequired('Verify your second factor to continue.');
     }
 }
+
+/** True when a backup id matches the helper-generated format. */
+function n8n_backup_id_valid(string $id): bool
+{
+    return preg_match('/^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6,12}$/', $id) === 1;
+}
+
+/** True when an update target is an exact version (no tags, ranges or shell text). */
+function n8n_update_version_valid(string $v): bool
+{
+    return strlen($v) <= 64
+        && preg_match('/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/', $v) === 1;
+}
+
+/** Strip terminal escapes and control characters from journal lines. */
+function n8n_log_lines_sanitize(array $lines): array
+{
+    $out = [];
+    foreach ($lines as $line) {
+        if (!is_string($line)) {
+            $line = is_scalar($line) ? (string)$line : '';
+        }
+        $line = preg_replace('/\x1B\[[0-9;?]*[ -\/]*[@-~]/', '', $line) ?? '';
+        $line = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $line) ?? '';
+        if (strlen($line) > 2000) {
+            $line = substr($line, 0, 2000);
+        }
+        $out[] = rtrim($line, "\r\n");
+    }
+    return $out;
+}

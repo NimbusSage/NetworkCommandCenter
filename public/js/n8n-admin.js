@@ -22,6 +22,12 @@ const N8NCFG = {
             panel.classList.toggle('d-none', panel.dataset.n8nPanel !== tab);
         });
         if (tab === 'packages') this.loadPackages();
+        if (tab === 'maintenance') this.loadMaintenance();
+        if (tab !== 'maintenance') {
+            this.toggleLogFollow(false);
+            const follow = document.getElementById('n8n-log-follow');
+            if (follow) follow.checked = false;
+        }
     },
 
     async load(showToast = false) {
@@ -61,6 +67,7 @@ const N8NCFG = {
             N8NADMIN.render(d.settings || {});
         }
         this._renderEnv(d);
+        this._renderMaintStatus(d);
         if (this._packagesUnlocked()) this.loadPackages();
 
         const m = d.smtp || {};
@@ -583,6 +590,272 @@ const N8NCFG = {
                 this.loadPackages();
             },
         });
+    },
+
+    _maintUnlocked() {
+        const card = document.getElementById('n8n-maintenance-card');
+        return !!card && card.dataset.n8nCanAdvanced === '1';
+    },
+
+    _renderMaintStatus(d) {
+        const version = document.getElementById('n8n-maint-version');
+        if (version) version.textContent = d.version ? 'v' + d.version : '—';
+        const prev = document.getElementById('n8n-maint-prev');
+        if (prev) prev.textContent = d.previous_version || '—';
+        const timer = document.getElementById('n8n-update-timer');
+        if (timer) timer.checked = !!d.update_timer;
+    },
+
+    loadMaintenance() {
+        if (!this._maintUnlocked()) return;
+        this.loadBackups();
+        this.loadLogs(false, true);
+    },
+
+    async loadBackups() {
+        if (!this._maintUnlocked()) return;
+        const list = document.getElementById('n8n-backup-list');
+        if (!list) return;
+        list.innerHTML = '<span class="text-muted">Loading…</span>';
+        try {
+            const d = await NCC.api('/api/n8n.php?action=backup_list');
+            if (!d.ok) throw new Error(d.error || 'Could not list backups.');
+            this._renderBackups(Array.isArray(d.backups) ? d.backups : []);
+        } catch (e) {
+            list.innerHTML = '<div class="text-danger">' + this._esc(e.message) + '</div>';
+        }
+    },
+
+    _renderBackups(backups) {
+        const list = document.getElementById('n8n-backup-list');
+        if (!list) return;
+        if (!backups.length) {
+            list.innerHTML = '<div class="text-muted">No manual backups yet.</div>';
+            return;
+        }
+        const rows = backups.map(b => {
+            const created = b.created_at ? new Date(Number(b.created_at) * 1000).toLocaleString() : '—';
+            const size = this._formatBytes(b.size);
+            return `<tr>
+                <td class="small"><code>${this._esc(b.id)}</code></td>
+                <td class="small">${this._esc(created)}</td>
+                <td class="small">${this._esc(size)}</td>
+                <td class="small text-end text-nowrap">
+                    <button type="button" class="btn btn-xs btn-outline-secondary me-1" title="Download backup"
+                            onclick="N8NCFG.exportBackup(${this._js(b.id)})">
+                        <i class="fa-solid fa-download"></i>
+                    </button>
+                    <button type="button" class="btn btn-xs btn-outline-danger" title="Restore backup"
+                            onclick="N8NCFG.restoreBackup(${this._js(b.id)})">
+                        <i class="fa-solid fa-rotate-left me-1"></i>Restore
+                    </button>
+                </td>
+            </tr>`;
+        }).join('');
+        list.innerHTML = `<div class="table-responsive"><table class="table table-sm align-middle mb-0">
+            <thead><tr><th>Backup</th><th>Created</th><th>Size</th><th></th></tr></thead>
+            <tbody>${rows}</tbody></table></div>`;
+    },
+
+    createBackup() {
+        const btn = document.getElementById('n8n-backup-create');
+        const result = document.getElementById('n8n-backup-result');
+        if (btn) btn.disabled = true;
+        if (result) result.textContent = 'Stopping n8n and creating the backup…';
+        this._advancedRequest('backup_create', {}, {
+            onSuccess: async (d) => {
+                if (result) {
+                    result.className = 'small mb-2 text-success';
+                    result.textContent = d.message || 'Backup created.';
+                }
+                NCC.toast(d.message || 'Backup created.', 'success');
+                await this.loadBackups();
+            },
+            onError: (status, body) => {
+                if (result) {
+                    result.className = 'small mb-2 text-danger';
+                    result.textContent = body.error || 'Could not create the backup.';
+                }
+                NCC.toast(body.error || 'Could not create the backup.', 'error');
+            },
+        }).finally(() => { if (btn) btn.disabled = false; });
+    },
+
+    restoreBackup(id) {
+        const msg = 'Restore backup ' + id + '?\n\nThis replaces the n8n data folder AND /etc/n8n/n8n.env '
+            + '(including the encryption key), then restarts n8n. Current data is moved aside and put back if n8n fails to start.';
+        if (!confirm(msg)) return;
+        this._advancedRequest('backup_restore', { id }, {
+            onSuccess: async (d) => {
+                NCC.toast(d.message || 'Backup restored.', 'success');
+                await N8NCFG.load();
+                await this.loadBackups();
+            },
+            onError: (status, body) => NCC.toast(body.error || 'Could not restore the backup.', 'error'),
+        });
+    },
+
+    async exportBackup(id) {
+        let res;
+        try {
+            res = await fetch('/api/n8n.php?action=backup_export', {
+                method: 'POST',
+                headers: {
+                    'X-CSRF-Token': NCC.csrfToken,
+                    'Accept': 'application/json',
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ id }),
+            });
+        } catch (e) {
+            NCC.toast(e.message || 'Download failed.', 'error');
+            return;
+        }
+        if (!res.ok) {
+            const body = await res.json().catch(() => ({}));
+            if (res.status === 403 && body.code === 'sudo_required') {
+                N8NADMIN._afterSudo = () => this.exportBackup(id);
+                N8NADMIN._openSudo();
+                return;
+            }
+            NCC.toast(body.error || 'Could not download the backup.', 'error');
+            return;
+        }
+        const blob = await res.blob();
+        const cd = res.headers.get('Content-Disposition') || '';
+        const m = /filename="([^"]+)"/.exec(cd);
+        const filename = m ? m[1] : ('ncc-n8n-backup-' + id + '.tar.gz');
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        NCC.toast('Backup downloaded.', 'success');
+    },
+
+    startUpdate() {
+        const input = document.getElementById('n8n-update-version');
+        const result = document.getElementById('n8n-update-result');
+        const version = input ? input.value.trim() : '';
+        if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
+            if (result) {
+                result.className = 'small mt-2 text-danger';
+                result.textContent = 'Enter an exact n8n version such as 2.50.15.';
+            }
+            return;
+        }
+        const btn = document.getElementById('n8n-update-start');
+        if (btn) btn.disabled = true;
+        this._advancedRequest('update', { version }, {
+            onSuccess: (d) => {
+                const msg = d.message || ('Update to ' + version + ' started.');
+                if (result) {
+                    result.className = 'small mt-2 text-success';
+                    result.textContent = msg + ' Check service logs or wait for the unit to finish.';
+                }
+                NCC.toast(msg, 'success');
+            },
+            onError: (status, body) => {
+                if (result) {
+                    result.className = 'small mt-2 text-danger';
+                    result.textContent = body.error || 'Could not start the update.';
+                }
+                NCC.toast(body.error || 'Could not start the update.', 'error');
+            },
+        }).finally(() => { if (btn) btn.disabled = false; });
+    },
+
+    rollbackUpdate() {
+        if (!confirm('Start the n8n rollback job using the recorded previous version?')) return;
+        const result = document.getElementById('n8n-update-result');
+        this._advancedRequest('rollback', {}, {
+            onSuccess: (d) => {
+                const msg = d.message || 'Rollback started.';
+                if (result) {
+                    result.className = 'small mt-2 text-success';
+                    result.textContent = msg;
+                }
+                NCC.toast(msg, 'success');
+            },
+            onError: (status, body) => {
+                if (result) {
+                    result.className = 'small mt-2 text-danger';
+                    result.textContent = body.error || 'Could not start the rollback.';
+                }
+                NCC.toast(body.error || 'Could not start the rollback.', 'error');
+            },
+        });
+    },
+
+    setTimer(enabled) {
+        const checkbox = document.getElementById('n8n-update-timer');
+        if (checkbox) checkbox.disabled = true;
+        this._advancedRequest('timer', { enabled: !!enabled }, {
+            onSuccess: () => {
+                NCC.toast(enabled ? 'Automatic n8n updates enabled.' : 'Automatic n8n updates disabled.', 'success');
+            },
+            onError: (status, body) => {
+                if (checkbox) checkbox.checked = !enabled;
+                NCC.toast(body.error || 'Could not change the update timer.', 'error');
+            },
+        }).finally(() => { if (checkbox) checkbox.disabled = false; });
+    },
+
+    async loadLogs(append = false, reset = false) {
+        if (!this._maintUnlocked()) return;
+        const view = document.getElementById('n8n-log-view');
+        const linesSel = document.getElementById('n8n-log-lines');
+        if (!view) return;
+        if (reset) this._logCursor = '';
+        const lines = linesSel ? linesSel.value : '200';
+        // A follow poll starts after the last loaded timestamp; a fresh load
+        // always asks for the last N lines.
+        if (append && !this._logCursor) return;
+        let url = '/api/n8n.php?action=logs&lines=' + encodeURIComponent(lines);
+        if (append && this._logCursor) {
+            url += '&since=' + encodeURIComponent(this._logCursor);
+        }
+        if (!append) {
+            view.textContent = 'Loading logs…';
+        }
+        try {
+            const d = await NCC.api(url);
+            if (!d.ok) throw new Error(d.error || 'Could not read the logs.');
+            const rows = Array.isArray(d.lines) ? d.lines : [];
+            if (d.cursor) this._logCursor = d.cursor;
+            if (append) {
+                if (rows.length) {
+                    const prev = view.textContent === 'Select refresh to load logs.' ? '' : view.textContent;
+                    view.textContent = (prev ? prev.replace(/\n+$/, '') + '\n' : '') + rows.join('\n');
+                }
+            } else {
+                view.textContent = rows.length ? rows.join('\n') : 'No log lines returned.';
+            }
+            view.scrollTop = view.scrollHeight;
+        } catch (e) {
+            if (!append) view.textContent = 'Could not load logs: ' + (e.message || 'error');
+        }
+    },
+
+    toggleLogFollow(enabled) {
+        if (this._logTimer) {
+            clearInterval(this._logTimer);
+            this._logTimer = null;
+        }
+        if (enabled) {
+            this.loadLogs(true);
+            this._logTimer = setInterval(() => {
+                const follow = document.getElementById('n8n-log-follow');
+                if (!follow || !follow.checked) {
+                    this.toggleLogFollow(false);
+                    return;
+                }
+                this.loadLogs(true);
+            }, 5000);
+        }
     },
 
     _js(v) {

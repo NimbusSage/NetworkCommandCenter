@@ -28,7 +28,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $action = $_GET['action'] ?? '';
-$write_actions = ['save_settings', 'save_advanced', 'save_smtp', 'clear_smtp', 'test_email', 'verify_2fa', 'packages_inspect', 'packages_approve', 'packages_remove', 'packages_import'];
+$write_actions = ['save_settings', 'save_advanced', 'save_smtp', 'clear_smtp', 'test_email', 'verify_2fa', 'packages_inspect', 'packages_approve', 'packages_remove', 'packages_import', 'backup_create', 'backup_restore', 'backup_export', 'update', 'rollback', 'timer'];
 if (in_array($action, $write_actions, true)) {
     api_require_method('POST');
 }
@@ -388,6 +388,161 @@ try {
             ncc_audit('integrations.n8n_packages_imported', 'n8n', [
                 'packages' => array_map(static fn(array $i): string => $i['name'] . '@' . $i['version'], $imported),
             ]);
+            echo json_encode($res);
+            break;
+        }
+
+        case 'backup_list': {
+            require_permission_api('integrations.n8n.advanced');
+            $res = n8n_helper_call(['action' => 'backup_list'], 30);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not list backups.']);
+                break;
+            }
+            echo json_encode($res);
+            break;
+        }
+
+        case 'backup_create': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $res = n8n_helper_call(['action' => 'backup_create'], 180);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not create the backup.']);
+                break;
+            }
+            ncc_audit('integrations.n8n_backup_created', 'n8n', ['id' => $res['backup']['id'] ?? '']);
+            echo json_encode($res);
+            break;
+        }
+
+        case 'backup_restore': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $id = trim((string)($body['id'] ?? ''));
+            if (!n8n_backup_id_valid($id)) {
+                throw new InvalidArgumentException('Backup id is not valid.');
+            }
+            $res = n8n_helper_call(['action' => 'backup_restore', 'id' => $id], 240);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not restore the backup.']);
+                break;
+            }
+            ncc_audit('integrations.n8n_backup_restored', 'n8n', ['id' => $id]);
+            echo json_encode($res);
+            break;
+        }
+
+        case 'backup_export': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $id = trim((string)($body['id'] ?? ''));
+            if (!n8n_backup_id_valid($id)) {
+                throw new InvalidArgumentException('Backup id is not valid.');
+            }
+            $stage = n8n_helper_call(['action' => 'backup_export', 'id' => $id], 60);
+            if (empty($stage['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $stage['error'] ?? 'Could not stage the backup for download.']);
+                break;
+            }
+            $token = (string)($stage['token'] ?? '');
+            if (!preg_match('/^[a-f0-9]{32}$/', $token)) {
+                throw new RuntimeException('The helper returned an invalid export token.');
+            }
+            $filename = basename((string)($stage['filename'] ?? ('ncc-n8n-backup-' . $id . '.tar.gz')));
+            if (!preg_match('/^[A-Za-z0-9._-]+$/', $filename)) {
+                $filename = 'ncc-n8n-backup-' . $id . '.tar.gz';
+            }
+            $dir = realpath('/run/ncc-n8n-export');
+            $real = realpath('/run/ncc-n8n-export/' . $token . '.tar.gz');
+            if ($real === false || $dir === false || dirname($real) !== $dir) {
+                n8n_helper_call(['action' => 'export_cleanup', 'token' => $token], 20);
+                throw new RuntimeException('The staged backup file is missing.');
+            }
+            ncc_audit('integrations.n8n_backup_exported', 'n8n', ['id' => $id]);
+            header('Content-Type: application/gzip');
+            header('Content-Disposition: attachment; filename="' . $filename . '"');
+            header('Content-Length: ' . filesize($real));
+            header('Cache-Control: no-store');
+            while (ob_get_level() > 0) {
+                ob_end_clean();
+            }
+            readfile($real);
+            n8n_helper_call(['action' => 'export_cleanup', 'token' => $token], 20);
+            exit;
+        }
+
+        case 'update': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $version = trim((string)($body['version'] ?? ''));
+            if (!n8n_update_version_valid($version)) {
+                throw new InvalidArgumentException('Enter an exact n8n version such as 2.50.15.');
+            }
+            $res = n8n_helper_call(['action' => 'update', 'version' => $version], 60);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not start the update.']);
+                break;
+            }
+            ncc_audit('integrations.n8n_update_started', 'n8n', ['version' => $version]);
+            echo json_encode($res);
+            break;
+        }
+
+        case 'rollback': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $res = n8n_helper_call(['action' => 'rollback'], 60);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not start the rollback.']);
+                break;
+            }
+            ncc_audit('integrations.n8n_rollback_started', 'n8n', ['version' => $res['version'] ?? '']);
+            echo json_encode($res);
+            break;
+        }
+
+        case 'timer': {
+            require_permission_api('integrations.n8n.advanced');
+            n8n_require_sudo();
+            $raw = $body['enabled'] ?? null;
+            if (!is_bool($raw) && !in_array($raw, [0, 1, '0', '1'], true)) {
+                throw new InvalidArgumentException('enabled must be true or false.');
+            }
+            $enabled = (bool)$raw;
+            $res = n8n_helper_call(['action' => 'timer', 'enabled' => $enabled], 60);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not change the update timer.']);
+                break;
+            }
+            ncc_audit('integrations.n8n_update_timer', 'n8n', ['enabled' => $enabled]);
+            echo json_encode($res);
+            break;
+        }
+
+        case 'logs': {
+            require_permission_api('integrations.n8n.advanced');
+            $payload = ['action' => 'logs'];
+            if (isset($_GET['lines'])) {
+                $payload['lines'] = (int)$_GET['lines'];
+            }
+            if (isset($_GET['since']) && is_string($_GET['since']) && $_GET['since'] !== '') {
+                $payload['since'] = $_GET['since'];
+            }
+            $res = n8n_helper_call($payload, 30);
+            if (empty($res['ok'])) {
+                http_response_code(400);
+                echo json_encode(['error' => $res['error'] ?? 'Could not read the n8n logs.']);
+                break;
+            }
+            $res['lines'] = n8n_log_lines_sanitize(is_array($res['lines'] ?? null) ? $res['lines'] : []);
             echo json_encode($res);
             break;
         }
