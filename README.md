@@ -253,14 +253,14 @@ If no domain is set, the config listens on `http://:80` for IP access (plain HTT
 
 ### Certificates for a Private Host (DNS-01)
 
-When the NCC hostname resolves to a private IP (for example `ncc.example.com -> 10.66.71.53`), Let's Encrypt cannot reach the server for the HTTP challenge. DNS-01 solves this: the ACME client writes a TXT record through RFC 2136 dynamic updates, authenticated with TSIG, and Let's Encrypt reads it from your authoritative nameservers. The steps below use Technitium DNS Server; any DNS server with RFC 2136 and TSIG support works the same way.
+When the NCC hostname resolves to a private IP (for example `ncc.example.com -> 10.0.0.20`), Let's Encrypt cannot reach the server for the HTTP challenge. DNS-01 solves this: the ACME client writes a TXT record through RFC 2136 dynamic updates, authenticated with TSIG, and Let's Encrypt reads it from your authoritative nameservers. The steps below use Technitium DNS Server; any DNS server with RFC 2136 and TSIG support works the same way.
 
 The zone must be publicly served, since ACME queries it over the internet, even if the NCC host itself is only reachable over the VPN.
 
 **1. Technitium: TSIG key and zone policy**
 
 1. Settings → TSIG → Add. Name the key `ncc-acme`, choose `HMAC-SHA256`, save, and copy the generated shared secret (shown once).
-2. Zones → your zone (for example `inferhaven.com`) → Options → Dynamic Updates (RFC 2136): set **Allow**.
+2. Zones → your zone (for example `example.com`) → Options → Dynamic Updates (RFC 2136): set **Allow**.
 3. In the same dialog add a Security Policy entry: TSIG key `ncc-acme`, domain `_acme-challenge.ncc.example.com`, allowed record types `TXT`. With that policy the key can change nothing else in the zone.
 
 **2. Verify the update path**
@@ -279,11 +279,11 @@ Then, from the NCC host:
 ```bash
 nsupdate -k /root/ncc-acme.key <<'EOF'
 server <TECHNITIUM_IP>
-zone inferhaven.com
+zone example.com
 update add _acme-challenge.ncc.example.com. 60 TXT "test-challenge"
 send
 EOF
-dig +short TXT _acme-challenge.ncc.example.com @ns1.inferhaven.com
+dig +short TXT _acme-challenge.ncc.example.com @ns1.example.com
 ```
 
 Delete the test record afterwards with the same block using `update delete`. If the TXT record is missing on some authoritative nameserver, wait for the zone transfer or raise the propagation delay below.
@@ -319,7 +319,7 @@ The deploy hook copies the certificate to `/etc/caddy/ncc-certs/` (root:caddy, k
 **4. Point Caddy at the certificate**
 
 ```bash
-sudo NCC_DOMAIN=ncc.example.com NCC_ALIAS_HOSTS=10.66.71.53 \
+sudo NCC_DOMAIN=ncc.example.com NCC_ALIAS_HOSTS=10.0.0.20 \
      NCC_TLS_CERT=/etc/caddy/ncc-certs/fullchain.pem \
      NCC_TLS_KEY=/etc/caddy/ncc-certs/privkey.pem \
      INSTALL_DIR=/var/www/ncc FPM_SOCK=unix:/run/php/php8.2-fpm.sock \
@@ -328,14 +328,14 @@ sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 sudo systemctl reload caddy
 ```
 
-`http://10.66.71.53` now redirects to the hostname, which serves a publicly trusted certificate.
+`http://10.0.0.20` now redirects to the hostname, which serves a publicly trusted certificate.
 
 **5. Verify**
 
 ```bash
 openssl s_client -connect ncc.example.com:443 -servername ncc.example.com </dev/null 2>/dev/null \
   | openssl x509 -noout -issuer -dates
-curl -sI http://10.66.71.53 | head -3
+curl -sI http://10.0.0.20 | head -3
 sudo certbot renew --dry-run
 ```
 
