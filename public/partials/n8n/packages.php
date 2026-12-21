@@ -1,10 +1,27 @@
 <?php
 /**
- * n8n → Packages sub-panel: approved community nodes.
- * Expects $n8n_can_advanced (bool).
+ * n8n → Packages sub-panel: package settings and approved community nodes.
+ * Expects $n8n_values (current env values) and $n8n_can_advanced (bool).
  */
+$n8n_values = $n8n_values ?? [];
 $n8n_can_advanced = $n8n_can_advanced ?? false;
+$n8n_group_meta = n8n_catalog_groups();
+$n8n_packages_label = $n8n_group_meta['packages']['label'] ?? 'Packages';
 ?>
+<div class="ncc-card mb-3" data-n8n-card="packages" id="n8n-package-settings-card">
+    <div class="ncc-card-body">
+        <div class="d-flex align-items-center justify-content-between gap-2 mb-2 flex-wrap">
+            <h6 class="fw-semibold mb-0"><?= htmlspecialchars($n8n_packages_label, ENT_QUOTES, 'UTF-8') ?></h6>
+            <button class="btn btn-sm btn-primary" type="button" onclick="N8NADMIN.save('packages')">
+                <i class="fa-solid fa-floppy-disk me-1"></i>Review &amp; save
+            </button>
+        </div>
+        <div class="row g-3">
+            <div class="col-12"><?= n8n_render_group('packages', $n8n_values, $n8n_can_advanced) ?></div>
+        </div>
+    </div>
+</div>
+
 <div class="ncc-card mb-3" id="n8n-packages-card" data-n8n-can-advanced="<?= $n8n_can_advanced ? '1' : '0' ?>">
     <div class="ncc-card-body">
         <div class="d-flex align-items-start justify-content-between gap-2 mb-2 flex-wrap">

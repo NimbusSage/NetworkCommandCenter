@@ -4,6 +4,7 @@
  * Requires the settings.manage permission.
  */
 require_once __DIR__ . '/../includes/bootstrap.php';
+require_once __DIR__ . '/../includes/n8n_ui.php';
 require_auth();
 require_permission('settings.manage');
 
