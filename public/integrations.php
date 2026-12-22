@@ -37,6 +37,11 @@ require_once __DIR__ . '/../includes/header.php';
                 <i class="fa-solid fa-robot me-1"></i>n8n
             </button>
         </li>
+        <li class="nav-item">
+            <button class="nav-link" id="tab-btn-oxidized" onclick="INTEGTABS.switchTab('oxidized')">
+                <i class="fa-solid fa-file-code me-1"></i>Oxidized
+            </button>
+        </li>
     </ul>
 
     <!-- UISP tab -->
@@ -227,6 +232,24 @@ require_once __DIR__ . '/../includes/header.php';
             </div>
         <?php endforeach; ?>
     </div><!-- /#integ-tab-n8n -->
+
+    <!-- Oxidized tab -->
+    <div id="integ-tab-oxidized" class="d-none">
+        <div class="d-flex align-items-center justify-content-between mb-3 flex-wrap gap-2">
+            <div>
+                <h5 class="mb-0 fw-semibold"><i class="fa-solid fa-file-code me-2 text-primary"></i>Oxidized Servers</h5>
+                <div class="text-muted small">Connections used by the Oxidized Configs tool. NCC talks to Oxidized from the server side.</div>
+            </div>
+            <a class="btn btn-sm btn-primary" href="/oxidized.php?servers=1">
+                <i class="fa-solid fa-gear me-1"></i>Manage Oxidized servers
+            </a>
+        </div>
+        <div id="integ-ox-list">
+            <div class="text-muted small text-center p-4">
+                <i class="fa-solid fa-spinner fa-spin me-2"></i>Loading…
+            </div>
+        </div>
+    </div><!-- /#integ-tab-oxidized -->
 
 </div><!-- /.content-wrapper -->
 
@@ -435,11 +458,12 @@ require_once __DIR__ . '/../includes/header.php';
 <script>
 const INTEGTABS = {
     switchTab(tab) {
-        for (const t of ['uisp', 'n8n']) {
+        for (const t of ['uisp', 'n8n', 'oxidized']) {
             document.getElementById('tab-btn-' + t).classList.toggle('active', t === tab);
             document.getElementById('integ-tab-' + t).classList.toggle('d-none', t !== tab);
         }
         if (tab === 'n8n' && !N8NCFG._loaded) N8NCFG.load();
+        if (tab === 'oxidized') INTEG.loadOxServers();
     },
 };
 </script>
@@ -756,6 +780,58 @@ const INTEG = {
             await this.loadServers();
         } catch(e) {
             NCC.toast('Failed to apply URL: ' + e.message, 'error');
+        }
+    },
+
+    // ── Oxidized servers (read-only summary; management lives on oxidized.php) ──
+    async loadOxServers() {
+        const el = document.getElementById('integ-ox-list');
+        if (!el) return;
+        el.innerHTML = '<div class="text-muted small text-center p-4"><i class="fa-solid fa-spinner fa-spin me-2"></i>Loading…</div>';
+        try {
+            const data = await NCC.api('/api/oxidized.php?action=list_servers');
+            const servers = data.servers || [];
+            if (!servers.length) {
+                el.innerHTML = `<div class="ncc-card"><div class="ncc-card-body text-center text-muted py-5">
+                    <i class="fa-solid fa-file-code mb-3" style="font-size:2rem;opacity:.3;display:block"></i>
+                    No Oxidized servers configured yet.<br>
+                    <a class="btn btn-sm btn-primary mt-3" href="/oxidized.php?servers=1"><i class="fa-solid fa-plus me-1"></i>Add an Oxidized server</a>
+                </div></div>`;
+                return;
+            }
+            el.innerHTML = servers.map(s => {
+                const enabledBadge = s.enabled
+                    ? '<span class="badge bg-success fw-normal ms-1" style="font-size:.7rem">Enabled</span>'
+                    : '<span class="badge bg-secondary fw-normal ms-1" style="font-size:.7rem">Disabled</span>';
+                const authBadge = s.auth_username
+                    ? '<span class="badge bg-info text-dark fw-normal ms-1" style="font-size:.7rem"><i class="fa-solid fa-lock me-1"></i>Basic auth</span>'
+                    : '';
+                return `<div class="ncc-card mb-2 integ-server-card">
+                    <div class="d-flex align-items-start gap-3 p-3">
+                        <div class="pt-1 text-primary opacity-75" style="flex-shrink:0"><i class="fa-solid fa-file-code" style="font-size:1.4rem"></i></div>
+                        <div class="flex-grow-1 min-width-0">
+                            <div class="fw-semibold">${this._esc(s.label)}${enabledBadge}${authBadge}</div>
+                            <div class="text-muted small mt-1" style="word-break:break-all">${this._esc(s.base_url)}</div>
+                        </div>
+                        <div class="d-flex gap-1 flex-shrink-0">
+                            <button class="btn btn-xs btn-outline-info" onclick="INTEG.testOxServer(${s.id})" title="Test connection">
+                                <i class="fa-solid fa-plug"></i>
+                            </button>
+                        </div>
+                    </div>
+                </div>`;
+            }).join('');
+        } catch (e) {
+            el.innerHTML = `<div class="text-danger small p-3"><i class="fa-solid fa-triangle-exclamation me-2"></i>${this._esc(e.message)}</div>`;
+        }
+    },
+
+    async testOxServer(id) {
+        try {
+            const d = await NCC.api('/api/oxidized.php?action=test_server', 'POST', { id });
+            NCC.toast(d.message || 'Connected to Oxidized.', 'success');
+        } catch (e) {
+            NCC.toast('Test failed: ' + e.message, 'error');
         }
     },
 
