@@ -353,6 +353,21 @@ function get_migrations(): array {
                   revert_of INTEGER NOT NULL DEFAULT 0
               );
               CREATE INDEX IF NOT EXISTS idx_n8n_history_ts ON n8n_config_history(ts);",
+
+        // v17 — Oxidized config backups: store Oxidized web servers (base URL +
+        //        optional encrypted Basic auth). Tech role gets read access by default.
+        17 => "CREATE TABLE IF NOT EXISTS oxidized_servers (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  label TEXT NOT NULL,
+                  base_url TEXT NOT NULL,
+                  verify_ssl INTEGER NOT NULL DEFAULT 1,
+                  auth_username TEXT NOT NULL DEFAULT '',
+                  auth_password_encrypted TEXT NOT NULL DEFAULT '',
+                  enabled INTEGER NOT NULL DEFAULT 1,
+                  sort_order INTEGER NOT NULL DEFAULT 0,
+                  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+              );
+              INSERT OR IGNORE INTO role_permissions (role, permission) VALUES ('tech','tools.oxidized');",
     ];
 }
 

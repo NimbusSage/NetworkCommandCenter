@@ -64,6 +64,11 @@ return [
     // Local address used for the health check. Must be loopback.
     'n8n_internal_url' => 'http://127.0.0.1:5678',
 
+    // ── Oxidized config backups ──────────────────────────────────────────────
+    // Server-side cache TTL (seconds) for the Oxidized node list. The trimmed
+    // list is shared by all users; configs and versions are fetched live.
+    'oxidized_cache_nodes_ttl' => 300,
+
     // ── Script hosting ───────────────────────────────────────────────────────
     // Git working repository for hosted .rsc scripts (outside the web docroot).
     'scripts_repo_path' => '/var/lib/ncc/scripts',
