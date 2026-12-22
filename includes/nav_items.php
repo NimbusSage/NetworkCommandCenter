@@ -52,6 +52,12 @@ $nav_config = [
                 'url'        => '/pushCommand.php',
                 'permission' => 'tools.push',
             ],
+            [
+                'title'      => 'Oxidized Configs',
+                'icon'       => 'fa-solid fa-file-code',
+                'url'        => '/oxidized.php',
+                'permission' => 'tools.oxidized',
+            ],
         ],
     ],
     [

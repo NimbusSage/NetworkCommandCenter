@@ -28,6 +28,7 @@ A lightweight, self-hosted web application for running networking tasks from a c
 | **Alert Scheduler** | Communication & Alerts | Schedule and dispatch alerts via Google Chat webhooks and email (SMTP), with recurrence and templates |
 | **Scripting Portal** | Automation | Host `.rsc` scripts for MikroTik fetch, track versions in git, and edit together live |
 | **Automations** | Automation | Embedded n8n workspace for workflows and integrations |
+| **Oxidized Configs** | Network Tools | Browse, compare and download device configuration backups from one or more Oxidized servers (secure server-side connection, optional Basic auth) |
 | **Admin** | Administration | Users, roles, permission matrix, 2FA reset, sessions, settings and audit logs |
 
 ---
@@ -423,6 +424,24 @@ n8n runs natively under systemd (`ncc-n8n`) on `127.0.0.1:5678`. Its **editor** 
 - **Updating** — n8n is pinned to a known version (default `2.50.15`) and automatic updates are **off by default**. The installer creates but does not enable `ncc-n8n-update.timer`; enable it with `sudo NCC_N8N_AUTO_UPDATE=1 ./install.sh` or `sudo systemctl enable --now ncc-n8n-update.timer`. `update.sh` skips n8n unless you pass `NCC_UPDATE_N8N=1`. Each update locks out overlaps, backs up `/var/lib/n8n/.n8n` and `/etc/n8n/n8n.env` to `/var/backups/ncc-n8n/<timestamp>/`, installs the pinned or requested version, health-checks it and automatically restores the previous version and data if it fails. Check status with `systemctl list-timers ncc-n8n-update.timer`, or run `sudo bash /var/www/ncc/deploy/n8n/update-n8n.sh [version]` manually.
 - **Workflows are not bundled** — import your chosen workflows by hand in the n8n UI: **Workflows → Add workflow → Import from File** (JSON), then configure credentials and environment variables inside n8n. Never commit workflow exports that contain tokens, webhook URLs or credentials; keep credentials in n8n's credential store.
 - **Manual install** — `sudo N8N_DOMAIN=n8n.example.com NCC_ORIGIN=https://ncc.example.com:9443 bash deploy/n8n/install-n8n.sh`; update with `sudo bash deploy/n8n/update-n8n.sh`.
+
+---
+
+## Oxidized Configs
+
+NCC can show device configuration backups from one or more Oxidized servers without exposing Oxidized itself. The browser only calls NCC (`/api/oxidized.php`); the NCC server talks to the Oxidized web API (`oxidized-web`). Oxidized stays on the private network and needs no public login.
+
+- **Setup** — In Oxidized, enable the web extension on a private interface, for example:
+  ```yaml
+  extensions:
+    oxidized-web:
+      listen: 0.0.0.0:8888
+  ```
+  Allow only the NCC host to reach that port in the firewall. In NCC open **Oxidized Configs → Servers** (or **Integrations → Oxidized → Manage Oxidized servers**) and add the base URL, for example `http://oxidized.example.com:8888`. Add a username and password only if a reverse proxy puts Basic auth in front of Oxidized. Credentials are stored AES-256-GCM encrypted and never returned to the browser.
+- **Browse and compare** — Search, filter by group or status, view the current configuration, pick an older version from the version list, compare a version with the previous one (unified diff) and copy or download a configuration.
+- **Permissions** — `tools.oxidized` (Tech by default; Admin always) allows browsing. `settings.manage` allows adding, editing, testing and deleting servers. Viewers have no access unless granted in Admin → Roles. Configurations can contain device credentials, so grant this permission with care.
+- **Caching** — The trimmed node list is cached server-side for `oxidized_cache_nodes_ttl` seconds (default 300) in `/var/cache/ncc`; **Refresh** bypasses the cache. Configurations, versions and diffs are fetched live.
+- **Endpoints used** — `/nodes.json`, `/node/fetch/<group>/<node>.json`, `/node/version.json`, `/node/version/view`, `/node/version/diffs`, `/node/show/<node>.json` (connection probe).
 
 ---
 

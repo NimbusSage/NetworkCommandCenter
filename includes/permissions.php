@@ -33,6 +33,7 @@ function ncc_permissions(): array
         'tools.push'         => ['Command Pusher', 'Push commands to devices'],
         'tools.alerts'       => ['Alert Scheduler', 'Manage scheduled alerts and webhooks'],
         'tools.uisp'         => ['UISP tools', 'Use the UISP Dashboard and Site Explorer'],
+        'tools.oxidized'     => ['Oxidized Configs', 'Browse and compare device configuration backups from Oxidized'],
         'scripts.view'       => ['View scripts', 'See scripts, versions and history'],
         'scripts.edit'       => ['Edit scripts', 'Create, upload and save script changes'],
         'scripts.publish'    => ['Publish scripts', 'Enable, disable, restore or delete scripts'],
@@ -50,7 +51,7 @@ function ncc_default_role_permissions(): array
 {
     return [
         'tech' => [
-            'tools.dashboard', 'tools.bgp', 'tools.push', 'tools.alerts', 'tools.uisp',
+            'tools.dashboard', 'tools.bgp', 'tools.push', 'tools.alerts', 'tools.uisp', 'tools.oxidized',
             'scripts.view', 'scripts.edit', 'automations.view',
         ],
         'viewer' => [
