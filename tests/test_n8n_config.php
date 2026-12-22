@@ -84,6 +84,7 @@ test('custom keys enforce prefix, denylist and value rules', function () {
     assert_eq('N8N_FOO_BAR', n8n_validate_custom_key('N8N_FOO_BAR'));
     assert_eq('TZ', n8n_validate_custom_key('TZ'));
     assert_eq('NODE_OPTIONS', n8n_validate_custom_key('NODE_OPTIONS'));
+    assert_eq('NODE_FUNCTION_ALLOW_BUILTIN', n8n_validate_custom_key('NODE_FUNCTION_ALLOW_BUILTIN'));
     foreach (['PATH', 'LD_PRELOAD', 'N8N_ENCRYPTION_KEY', 'NODES_EXCLUDE',
               'N8N_FOO_FILE', 'FOO_BAR', 'n8n_lower', 'N8N_BAD-DASH'] as $bad) {
         $threw = false;

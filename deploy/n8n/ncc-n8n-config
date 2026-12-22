@@ -47,7 +47,7 @@ CUSTOM_META_PATH = "/var/lib/ncc/n8n-custom-keys.json"
 RESTART_COOLDOWN = 10
 HISTORY_KEEP = 50
 CUSTOM_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
-CUSTOM_SPECIAL_KEYS = {"TZ", "NODE_OPTIONS", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
+CUSTOM_SPECIAL_KEYS = {"TZ", "NODE_OPTIONS", "NODE_FUNCTION_ALLOW_BUILTIN", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
 CUSTOM_RESERVED_KEYS = {
     "PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH",
     "BASH_ENV", "ENV", "SHELL", "IFS", "N8N_CONFIG_FILES", "NODES_EXCLUDE", "NODES_INCLUDE",
@@ -268,7 +268,7 @@ def validate_custom_key(key):
         return key
     prefix_ok = key.startswith(("N8N_", "GENERIC_", "EXECUTIONS_"))
     if not prefix_ok and key not in CUSTOM_SPECIAL_KEYS:
-        raise ConfigError("Custom keys must start with N8N_, GENERIC_ or EXECUTIONS_, or be TZ, NODE_OPTIONS or an approved proxy key.")
+        raise ConfigError("Custom keys must start with N8N_, GENERIC_ or EXECUTIONS_, or be TZ, NODE_OPTIONS, NODE_FUNCTION_ALLOW_BUILTIN or an approved proxy key.")
     if key.endswith("_FILE"):
         raise ConfigError("Keys ending in _FILE are not allowed.")
     if key.startswith("NPM_CONFIG_"):
@@ -959,6 +959,8 @@ def selftest_checks():
             raise AssertionError("TZ rejected")
         if validate_custom_key("NODE_OPTIONS") != "NODE_OPTIONS":
             raise AssertionError("NODE_OPTIONS rejected")
+        if validate_custom_key("NODE_FUNCTION_ALLOW_BUILTIN") != "NODE_FUNCTION_ALLOW_BUILTIN":
+            raise AssertionError("NODE_FUNCTION_ALLOW_BUILTIN rejected")
         expect_error(lambda: validate_custom_key("PATH"))
         expect_error(lambda: validate_custom_key("N8N_FOO_FILE"))
         expect_error(lambda: validate_custom_key("N8N_ENCRYPTION_KEY"))

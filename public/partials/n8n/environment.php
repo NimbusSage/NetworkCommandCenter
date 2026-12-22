@@ -27,7 +27,9 @@ $n8n_can_advanced = $n8n_can_advanced ?? false;
                 A custom key changes how n8n behaves at startup. Locked catalog keys,
                 <code>PATH</code>, <code>N8N_CONFIG_FILES</code>, <code>NPM_CONFIG_*</code> and any <code>*_FILE</code>
                 name are rejected by the root helper. <code>NODE_OPTIONS</code> is allowed and changes Node startup
-                flags for the n8n process. n8n still enforces <code>N8N_BLOCK_ENV_ACCESS_IN_NODE=true</code>,
+                flags for the n8n process. <code>NODE_FUNCTION_ALLOW_BUILTIN</code> is allowed and sets which
+                Node built-in modules (for example <code>net</code>) workflow code can import.
+                n8n still enforces <code>N8N_BLOCK_ENV_ACCESS_IN_NODE=true</code>,
                 so workflow nodes cannot read these values with <code>$env</code>.
             </div>
         <?php endif; ?>
