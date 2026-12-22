@@ -323,12 +323,12 @@ function n8n_validate_custom_key(string $key): string
     if ($key === 'TZ') {
         return $key;
     }
-    $special = ['NODE_OPTIONS', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'];
+    $special = ['NODE_OPTIONS', 'NODE_FUNCTION_ALLOW_BUILTIN', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'];
     $prefixOk = str_starts_with($key, 'N8N_')
         || str_starts_with($key, 'GENERIC_')
         || str_starts_with($key, 'EXECUTIONS_');
     if (!$prefixOk && !in_array($key, $special, true)) {
-        throw new InvalidArgumentException('Custom keys must start with N8N_, GENERIC_ or EXECUTIONS_, or be TZ, NODE_OPTIONS or an approved proxy key.');
+        throw new InvalidArgumentException('Custom keys must start with N8N_, GENERIC_ or EXECUTIONS_, or be TZ, NODE_OPTIONS, NODE_FUNCTION_ALLOW_BUILTIN or an approved proxy key.');
     }
     if (str_ends_with($key, '_FILE')) {
         throw new InvalidArgumentException('Keys ending in _FILE are not allowed.');
