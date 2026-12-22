@@ -323,12 +323,12 @@ function n8n_validate_custom_key(string $key): string
     if ($key === 'TZ') {
         return $key;
     }
-    $special = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'];
+    $special = ['NODE_OPTIONS', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'];
     $prefixOk = str_starts_with($key, 'N8N_')
         || str_starts_with($key, 'GENERIC_')
         || str_starts_with($key, 'EXECUTIONS_');
     if (!$prefixOk && !in_array($key, $special, true)) {
-        throw new InvalidArgumentException('Custom keys must start with N8N_, GENERIC_ or EXECUTIONS_, or be TZ or an approved proxy key.');
+        throw new InvalidArgumentException('Custom keys must start with N8N_, GENERIC_ or EXECUTIONS_, or be TZ, NODE_OPTIONS or an approved proxy key.');
     }
     if (str_ends_with($key, '_FILE')) {
         throw new InvalidArgumentException('Keys ending in _FILE are not allowed.');
@@ -337,7 +337,7 @@ function n8n_validate_custom_key(string $key): string
         throw new InvalidArgumentException('NPM_CONFIG_ keys are not allowed.');
     }
     $reserved = [
-        'NODE_OPTIONS', 'PATH', 'HOME', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'PYTHONPATH',
+        'PATH', 'HOME', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'PYTHONPATH',
         'BASH_ENV', 'ENV', 'SHELL', 'IFS', 'N8N_CONFIG_FILES', 'NODES_EXCLUDE', 'NODES_INCLUDE',
         'N8N_EMAIL_MODE', 'N8N_SMTP_HOST', 'N8N_SMTP_PORT', 'N8N_SMTP_SSL', 'N8N_SMTP_STARTTLS',
         'N8N_SMTP_USER', 'N8N_SMTP_PASS', 'N8N_SMTP_SENDER',

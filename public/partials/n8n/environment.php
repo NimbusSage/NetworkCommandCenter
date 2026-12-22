@@ -24,9 +24,10 @@ $n8n_can_advanced = $n8n_can_advanced ?? false;
         <?php else: ?>
             <div class="alert alert-warning py-2 small mb-3">
                 <i class="fa-solid fa-triangle-exclamation me-1"></i>
-                A custom key changes how n8n behaves at startup. Locked catalog keys, <code>NODE_OPTIONS</code>,
+                A custom key changes how n8n behaves at startup. Locked catalog keys,
                 <code>PATH</code>, <code>N8N_CONFIG_FILES</code>, <code>NPM_CONFIG_*</code> and any <code>*_FILE</code>
-                name are rejected by the root helper. n8n still enforces <code>N8N_BLOCK_ENV_ACCESS_IN_NODE=true</code>,
+                name are rejected by the root helper. <code>NODE_OPTIONS</code> is allowed and changes Node startup
+                flags for the n8n process. n8n still enforces <code>N8N_BLOCK_ENV_ACCESS_IN_NODE=true</code>,
                 so workflow nodes cannot read these values with <code>$env</code>.
             </div>
         <?php endif; ?>
