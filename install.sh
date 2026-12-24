@@ -856,7 +856,7 @@ if [[ -z "$NCC_DOMAIN" || -z "$N8N_DOMAIN" ]]; then
         echo -e "  - No NCC domain was set: running plain HTTP. Set a domain in /etc/caddy/Caddyfile for automatic HTTPS."
     fi
     if [[ "$NCC_WITH_N8N" != "1" ]]; then
-        echo -e "  - n8n was not installed. See README section 'Automations (n8n)' to add it later."
+        echo -e "  - n8n was not installed. See docs/tools.md, 'Automations (n8n)', to add it later."
     fi
     echo ""
 fi
