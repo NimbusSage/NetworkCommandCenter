@@ -9,7 +9,7 @@ import { bracketMatching, indentOnInput } from '@codemirror/language';
 import { closeBrackets, closeBracketsKeymap, completionKeymap } from '@codemirror/autocomplete';
 import * as Y from 'yjs';
 import { WebsocketProvider } from 'y-websocket';
-import { yCollab, ySyncAnnotation } from 'y-codemirror.next';
+import { yCollab, ySyncAnnotation, yUndoManagerKeymap } from 'y-codemirror.next';
 import { routerosSupport } from './routeros.js';
 
 export const COLORS = [
@@ -114,12 +114,13 @@ const editorTheme = EditorView.theme({
 }, { dark: true });
 
 function baseExtensions(ctx) {
-    const { updateListener, onSaveRequest, wrapCompartment } = ctx;
+    // Together, undo must come from Yjs: the editor's own history would also take back what others typed.
+    const { updateListener, onSaveRequest, wrapCompartment, together = false } = ctx;
     return [
         lineNumbers(),
         highlightActiveLineGutter(),
         highlightSpecialChars(),
-        history(),
+        together ? [] : history(),
         drawSelection(),
         dropCursor(),
         EditorState.allowMultipleSelections.of(true),
@@ -135,7 +136,7 @@ function baseExtensions(ctx) {
             ...closeBracketsKeymap,
             ...defaultKeymap,
             ...searchKeymap,
-            ...historyKeymap,
+            ...(together ? yUndoManagerKeymap : historyKeymap),
             ...completionKeymap,
             indentWithTab,
             {
@@ -267,7 +268,7 @@ export function initScriptEditor(opts) {
             const collabExt = yCollab(ytext, awareness, { undoManager });
 
             view = new EditorView({
-                state: EditorState.create({ extensions: [...baseExtensions(ctx), collabExt] }),
+                state: EditorState.create({ extensions: [...baseExtensions({ ...ctx, together: true }), collabExt] }),
                 parent: container,
             });
 
